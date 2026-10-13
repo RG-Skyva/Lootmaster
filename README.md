@@ -37,7 +37,7 @@
   - Mit "!group" wechselt die Lootmethode zu Plündern als Gruppe. Erfodert die Bestätigung des Raidleads.
 
 # Sonstiges
-- Das Addon wurde im Juli 2027 fast vollständig mit Hilfe von KI entwickelt. Der Code wurde nicht gereviewed und es wurde keine Rücksicht auf die Code Qualität genommen.
+- Das Addon wurde im Juli 2026 fast vollständig mit Hilfe von KI entwickelt. Der Code wurde nicht gereviewed und es wurde keine Rücksicht auf die Code Qualität genommen.
 - Neue Funktionen sind aktuell nicht geplant.
 - Abgelehnte Funktionen
   - Elvui Skin: Für die meisten Anwender zu kompliziert zum Aktivieren, da für die Integration auch das ElvUI Addon aktualisiert werden muss.
