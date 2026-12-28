@@ -1,5 +1,5 @@
 local ADDON_FOLDER = ...
-local ADDON_VERSION = (GetAddOnMetadata and GetAddOnMetadata(ADDON_FOLDER or "SkyvasLootmaster", "Version")) or "1.1"
+local ADDON_VERSION = (GetAddOnMetadata and GetAddOnMetadata(ADDON_FOLDER or "SkyvasLootmaster", "Version")) or "1.1.1"
 local ADDON_MESSAGE_PREFIX = "SkyvasLM"
 
 SkyvasLootmasterDB = SkyvasLootmasterDB or {}
@@ -24,8 +24,18 @@ local UpdateMasterLootSettingsView
 local CreateButton
 local SmallHeaderFont
 local HandleMasterLootOpened
+local RefreshMasterLootFallbackDialog
 local WIN_TRADE_WINDOW_SECONDS = 300
 local ROLL_WINDOW_SECONDS = 300
+local LOGIN_RAID_RESTORE_SECONDS = 10
+local LOOT_THRESHOLD_TIMEOUT_SECONDS = 5
+local LOOT_CONFIRM_TIMEOUT_SECONDS = 5
+local LOOT_THRESHOLD_OPTIONS = {
+    { label = "Unverändert", short = "-" },
+    { value = 2, label = "Grün", short = "Grün" },
+    { value = 3, label = "Blau", short = "Blau" },
+    { value = 4, label = "Episch", short = "Episch" },
+}
 local SHARD_ITEM_IDS = {
     [45038] = true,
     [50274] = true,
@@ -397,7 +407,7 @@ local function ParseSystemRoll(message)
         return name, roll, "FR", maxRoll
     end
 
-    if minRoll * 2 == maxRoll then
+    if maxRoll >= 100 and minRoll * 2 == maxRoll then
         return name, roll, "UlduarMount", maxRoll
     end
 
@@ -658,6 +668,7 @@ local function ClearMasterLootTargets()
     settings.lootTarget = ""
     settings.shardTarget = ""
     settings.shardAssignCount = 0
+    settings.previousLootThreshold = nil
 
     if SLM.masterLootTargetInput then
         SLM.masterLootTargetInput:SetText("")
@@ -673,7 +684,14 @@ end
 local function HandleRaidRosterUpdate()
     local isInRaid = IsInRaidGroup()
     if isInRaid and not SLM.wasInRaidGroup then
-        ClearMasterLootTargets()
+        -- After a login or /reload the raid roster can arrive late. That is not a new raid.
+        local isSameRaidAfterLogin = SLM.raidRestoreUntil and GetTime() <= SLM.raidRestoreUntil
+        if not isSameRaidAfterLogin then
+            ClearMasterLootTargets()
+        end
+    end
+    if isInRaid then
+        SLM.raidRestoreUntil = nil
     end
 
     SLM.wasInRaidGroup = isInRaid and true or false
@@ -686,6 +704,10 @@ end
 local function NormalizePlayerName(name)
     name = TrimText(name)
     name = string.gsub(name, "%-.+$", "")
+    -- string.lower ignores UTF-8 umlauts and accents (À to Þ, except the multiplication sign).
+    name = string.gsub(name, "\195([\128-\150\152-\158])", function(character)
+        return "\195" .. string.char(string.byte(character) + 32)
+    end)
     return string.lower(name)
 end
 
@@ -1024,6 +1046,107 @@ local function GetMasterLootCandidateLegacy(index)
     return nil
 end
 
+-- Remembers the assignments made by this addon until the game confirms them. Loot handed out
+-- by hand or by other addons is deliberately not reported.
+local function RememberLootAttempt(slot, playerName)
+    SLM.lootAttempts = SLM.lootAttempts or {}
+    local itemLink = GetLootSlotLink(slot)
+    table.insert(SLM.lootAttempts, {
+        slot = slot,
+        itemLink = itemLink,
+        itemId = ExtractItemId(itemLink),
+        playerName = playerName,
+        expiresAt = GetTime() + LOOT_CONFIRM_TIMEOUT_SECONDS,
+    })
+end
+
+local function RemoveExpiredLootAttempts()
+    local attempts = SLM.lootAttempts or {}
+    for index = table.getn(attempts), 1, -1 do
+        if GetTime() > attempts[index].expiresAt then
+            table.remove(attempts, index)
+        end
+    end
+    return attempts
+end
+
+-- Only visible to the player: this writes to the own chat window and sends nothing.
+local function PrintLootAssignment(attempt)
+    if DEFAULT_CHAT_FRAME then
+        local playerName = ColorizeName(attempt.playerName, FindPlayerClass(attempt.playerName))
+        DEFAULT_CHAT_FRAME:AddMessage("|cff66ccffSkyva's Lootmaster:|r " .. attempt.itemLink .. " an " .. playerName .. " vergeben.")
+    end
+end
+
+-- "Anna receives loot: [Item]." names the player who really got the item.
+local function HandleLootMessage(message)
+    local attempts = RemoveExpiredLootAttempts()
+    local itemId = ExtractItemId(message)
+    if table.getn(attempts) == 0 or not itemId then
+        return
+    end
+
+    local receivedBy = string.match(message, "^(%S+)")
+    if receivedBy == string.match(LOOT_ITEM_SELF or "", "^(%S+)") then
+        receivedBy = UnitName("player")
+    end
+
+    for index, attempt in ipairs(attempts) do
+        if attempt.itemId == itemId and GetPlayerKey(attempt.playerName) == GetPlayerKey(receivedBy) then
+            table.remove(attempts, index)
+            PrintLootAssignment(attempt)
+            return
+        end
+    end
+    for _, attempt in ipairs(attempts) do
+        if attempt.itemId == itemId and not attempt.receivedByOther then
+            attempt.receivedByOther = true
+            return
+        end
+    end
+end
+
+local function PrintConfirmedLootAttempts(self)
+    local isWaiting = false
+    local attempts = SLM.lootAttempts or {}
+    for index = table.getn(attempts), 1, -1 do
+        local attempt = attempts[index]
+        if attempt.clearedAt then
+            if attempt.receivedByOther then
+                table.remove(attempts, index)
+            elseif GetTime() - attempt.clearedAt >= 1 then
+                table.remove(attempts, index)
+                PrintLootAssignment(attempt)
+            else
+                isWaiting = true
+            end
+        end
+    end
+    if not isWaiting then
+        self:SetScript("OnUpdate", nil)
+    end
+end
+
+-- Fallback when no loot message arrives: the emptied slot confirms the assignment. Wait a
+-- moment first, because the loot message may still name a different player.
+local function HandleLootSlotCleared(slot)
+    for _, attempt in ipairs(RemoveExpiredLootAttempts()) do
+        if attempt.slot == slot and not attempt.clearedAt then
+            attempt.clearedAt = GetTime()
+            SLM.lootConfirmFrame = SLM.lootConfirmFrame or CreateFrame("Frame")
+            SLM.lootConfirmFrame:SetScript("OnUpdate", PrintConfirmedLootAttempts)
+            return
+        end
+    end
+end
+
+-- Slot numbers belong to one loot window only.
+local function ForgetLootAttemptSlots()
+    for _, attempt in ipairs(SLM.lootAttempts or {}) do
+        attempt.slot = nil
+    end
+end
+
 local function GetMasterLootCandidates(slot)
     local candidates = {}
     local seenNames = {}
@@ -1206,8 +1329,26 @@ local function ScheduleMasterLootAssignments(assignments)
             return
         end
 
-        if GiveLootToCandidate(assignment.slot, assignment.candidateIndex) and assignment.optionKey == "shard" then
-            IncrementShardAssignmentCounter()
+        -- Candidate indexes shift when somebody leaves the raid. Search the whole list again
+        -- only when the remembered index no longer belongs to the chosen player.
+        local wantedName = NormalizePlayerName(assignment.targetName)
+        local candidateIndex = assignment.candidateIndex
+        if NormalizePlayerName(GetMasterLootCandidateLegacy(candidateIndex)) ~= wantedName then
+            candidateIndex = GetMasterLootCandidateIndexMap()[wantedName]
+        end
+        if not candidateIndex then
+            CancelMasterLootAssignments()
+            HandleMasterLootOpened()
+            return
+        end
+
+        -- Only hand out the slot while it still holds the item the target was chosen for.
+        local isSameItem = ExtractItemId(GetLootSlotLink(assignment.slot)) == assignment.itemId
+        if isSameItem then
+            RememberLootAttempt(assignment.slot, GetMasterLootCandidateLegacy(candidateIndex))
+            if GiveLootToCandidate(assignment.slot, candidateIndex) and assignment.optionKey == "shard" then
+                IncrementShardAssignmentCounter()
+            end
         end
         SLM.masterLootPendingIndex = (SLM.masterLootPendingIndex or 1) + 1
     end)
@@ -1219,17 +1360,25 @@ local function ApplyMasterLootFallbackSelection()
         return nil
     end
 
+    -- The input fields only exist once the main window was created, so write the settings directly.
+    local settings = GetMasterLootSettings()
     if SLM.masterLootFallbackOption == "shard" then
+        if settings.shardTarget ~= selectedName then
+            settings.shardAssignCount = 0
+        end
+        settings.shardTarget = selectedName
         if SLM.masterLootShardInput then
             SLM.masterLootShardInput:SetText(selectedName)
         end
     else
+        settings.lootTarget = selectedName
         if SLM.masterLootTargetInput then
             SLM.masterLootTargetInput:SetText(selectedName)
         end
     end
 
-    SaveMasterLootSettings()
+    SaveSession()
+    UpdateMasterLootShardCounterText()
     return selectedName
 end
 
@@ -1238,6 +1387,68 @@ local function GetMasterLootOptionLabel(optionKey)
         return "Shard/Frag"
     end
     return "Loot"
+end
+
+local function FindSelectableCandidate(candidates, playerName)
+    local normalizedName = NormalizePlayerName(playerName)
+    if normalizedName == "" then
+        return nil
+    end
+
+    for _, candidate in ipairs(candidates) do
+        if candidate.selectable and NormalizePlayerName(candidate.name) == normalizedName then
+            return candidate
+        end
+    end
+
+    return nil
+end
+
+-- Rebuilds the player list of the selection dialog. Returns false when there is nobody to choose from.
+RefreshMasterLootFallbackDialog = function()
+    local dialog = SLM.masterLootFallbackDialog
+    local candidates = GetMasterLootCandidates(SLM.masterLootFallbackSlot)
+    if not dialog or table.getn(candidates) == 0 then
+        return false
+    end
+
+    local hasLootCandidates = false
+    for _, candidate in ipairs(candidates) do
+        if candidate.isLootCandidate then
+            hasLootCandidates = true
+            break
+        end
+    end
+    for _, candidate in ipairs(candidates) do
+        -- Without a list from the server any raid member may be chosen for the next loot attempt.
+        candidate.selectable = candidate.isLootCandidate or not hasLootCandidates
+    end
+
+    local wantedName = SLM.masterLootFallbackWantedName or ""
+    -- Never preselect anybody: a hasty click on OK must not hand the loot to the wrong player.
+    local selected = FindSelectableCandidate(candidates, SLM.masterLootFallbackSelectedName)
+    local selectedName = selected and selected.name or nil
+
+    SLM.masterLootFallbackCandidates = candidates
+    SLM.masterLootFallbackHasLootCandidates = hasLootCandidates
+    SLM.masterLootFallbackSelectedName = selectedName
+
+    local text = GetMasterLootOptionLabel(SLM.masterLootFallbackOption) .. ": Spieler auswählen"
+    if wantedName ~= "" and not FindSelectableCandidate(candidates, wantedName) then
+        text = wantedName .. " kann diese Beute nicht erhalten.\n" .. text
+        dialog:SetHeight(134)
+    else
+        dialog:SetHeight(118)
+    end
+    dialog.text:SetText(text)
+    UIDropDownMenu_SetSelectedValue(dialog.dropdown, selectedName)
+    UIDropDownMenu_SetText(dialog.dropdown, selectedName or "Bitte wählen")
+    if selectedName then
+        dialog.okButton:Enable()
+    else
+        dialog.okButton:Disable()
+    end
+    return true
 end
 
 local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKey)
@@ -1249,22 +1460,9 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
     SLM.masterLootSelectionPending = true
     CancelMasterLootAssignments()
     SLM.masterLootFallbackSlot = slot
-    SLM.masterLootFallbackCandidates = candidates
     SLM.masterLootFallbackOption = optionKey or "loot"
-    SLM.masterLootFallbackSelectedName = candidates[1].name
-    local wantedNormalized = NormalizePlayerName(wantedName)
-    for _, candidate in ipairs(candidates) do
-        if wantedNormalized ~= "" and NormalizePlayerName(candidate.name) == wantedNormalized then
-            SLM.masterLootFallbackSelectedName = candidate.name
-            break
-        end
-    end
-    for _, candidate in ipairs(candidates) do
-        if wantedNormalized == "" and NormalizePlayerName(candidate.name) == NormalizePlayerName(UnitName("player")) then
-            SLM.masterLootFallbackSelectedName = candidate.name
-            break
-        end
-    end
+    SLM.masterLootFallbackWantedName = TrimText(wantedName)
+    SLM.masterLootFallbackSelectedName = nil
 
     if not SLM.masterLootFallbackDialog then
         local dialog = CreateFrame("Frame", "SkyvasLootmasterMasterLootFallbackDialog", UIParent)
@@ -1301,11 +1499,16 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
                 local info = UIDropDownMenu_CreateInfo()
                 info.text = candidate.name
                 info.value = candidate.name
+                if not candidate.selectable then
+                    info.text = candidate.name .. " (nicht berechtigt)"
+                    info.disabled = 1
+                end
                 info.checked = NormalizePlayerName(SLM.masterLootFallbackSelectedName) == NormalizePlayerName(candidate.name)
                 info.func = function(self)
                     SLM.masterLootFallbackSelectedName = self.value
                     UIDropDownMenu_SetSelectedValue(dialog.dropdown, self.value)
-                    UIDropDownMenu_SetText(dialog.dropdown, self:GetText())
+                    UIDropDownMenu_SetText(dialog.dropdown, self.value)
+                    dialog.okButton:Enable()
                 end
                 UIDropDownMenu_AddButton(info)
             end
@@ -1314,13 +1517,26 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
         dialog.okButton = CreateButton(dialog, "SkyvasLootmasterMasterLootFallbackOkButton", "OK", 70)
         dialog.okButton:SetPoint("BOTTOMLEFT", dialog, "BOTTOMLEFT", 48, 18)
         dialog.okButton:SetScript("OnClick", function()
-            if SLM.masterLootFallbackSelectedName then
-                local selectedName = ApplyMasterLootFallbackSelection()
-                if selectedName then
-                    SLM.masterLootSelectionPending = false
-                    dialog:Hide()
+            local selectedName = SLM.masterLootFallbackSelectedName
+            if not selectedName then
+                return
+            end
+
+            -- The chosen player may have left the raid while the dialog was open.
+            local canReceiveLoot = GetMasterLootCandidateIndexMap()[NormalizePlayerName(selectedName)] ~= nil
+            if SLM.masterLootWindowOpen and SLM.masterLootFallbackHasLootCandidates and not canReceiveLoot then
+                SLM.masterLootFallbackWantedName = selectedName
+                SLM.masterLootFallbackSelectedName = nil
+                if RefreshMasterLootFallbackDialog() then
                     return
                 end
+            end
+
+            ApplyMasterLootFallbackSelection()
+            SLM.masterLootSelectionPending = false
+            dialog:Hide()
+            if SLM.masterLootWindowOpen and canReceiveLoot then
+                HandleMasterLootOpened()
             end
         end)
 
@@ -1334,12 +1550,11 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
         SLM.masterLootFallbackDialog = dialog
     end
 
-    local dialog = SLM.masterLootFallbackDialog
-    dialog.text:SetText(GetMasterLootOptionLabel(SLM.masterLootFallbackOption) .. ": Spieler auswählen")
-    local selectedName = SLM.masterLootFallbackSelectedName or candidates[1].name
-    UIDropDownMenu_SetSelectedValue(dialog.dropdown, selectedName)
-    UIDropDownMenu_SetText(dialog.dropdown, selectedName)
-    dialog:Show()
+    if RefreshMasterLootFallbackDialog() then
+        SLM.masterLootFallbackDialog:Show()
+    else
+        SLM.masterLootSelectionPending = false
+    end
 end
 
 local function IsPlayerMasterLooter()
@@ -1348,10 +1563,10 @@ local function IsPlayerMasterLooter()
         if lootMethod ~= "master" then
             return false
         end
-        if partyMaster == 0 or raidMaster == 0 then
+        if partyMaster == 0 then
             return true
         end
-        if raidMaster and UnitName("raid" .. raidMaster) == UnitName("player") then
+        if raidMaster and raidMaster > 0 and UnitName("raid" .. raidMaster) == UnitName("player") then
             return true
         end
         if partyMaster and UnitName("party" .. partyMaster) == UnitName("player") then
@@ -1360,6 +1575,18 @@ local function IsPlayerMasterLooter()
     end
 
     return false
+end
+
+local function CloseMasterLootSelectionIfNotMasterLooter()
+    if IsPlayerMasterLooter() then
+        return
+    end
+
+    CancelMasterLootAssignments()
+    SLM.masterLootSelectionPending = false
+    if SLM.masterLootFallbackDialog then
+        SLM.masterLootFallbackDialog:Hide()
+    end
 end
 
 local function UpdateMasterLootIcon()
@@ -1487,6 +1714,14 @@ HandleMasterLootOpened = function()
         return
     end
 
+    -- A name typed into the settings counts even if it was not confirmed with Enter.
+    if SLM.masterLootTargetInput and SLM.masterLootShardInput
+        and (SLM.masterLootTargetInput:GetText() ~= settings.lootTarget
+            or SLM.masterLootShardInput:GetText() ~= settings.shardTarget)
+    then
+        SaveMasterLootSettings()
+    end
+
     local lootSlots = {}
     local requiredTargets = {}
 
@@ -1532,7 +1767,7 @@ HandleMasterLootOpened = function()
     for _, lootInfo in ipairs(lootSlots) do
         local candidateIndex = candidateIndexByName[NormalizePlayerName(lootInfo.targetName)]
         if candidateIndex then
-            table.insert(assignments, { slot = lootInfo.slot, candidateIndex = candidateIndex, optionKey = lootInfo.optionKey })
+            table.insert(assignments, { slot = lootInfo.slot, itemId = ExtractItemId(lootInfo.itemLink), targetName = lootInfo.targetName, candidateIndex = candidateIndex, optionKey = lootInfo.optionKey })
         else
             ShowMasterLootFallbackDialog(lootInfo.slot, lootInfo.itemLink, lootInfo.targetName, lootInfo.optionKey)
             return
@@ -1617,12 +1852,95 @@ local function SetMasterLootTo(playerName, unitToken, fallbackIndex)
     end
 end
 
+-- The client sends the loot method and threshold together, so the threshold may only be
+-- changed after the new loot method has arrived (PARTY_LOOT_METHOD_CHANGED).
+local function RequestLootThreshold(lootMethod, threshold)
+    SLM.pendingLootThreshold = nil
+    if threshold then
+        SLM.pendingLootThreshold = {
+            lootMethod = lootMethod,
+            threshold = threshold,
+            expiresAt = GetTime() + LOOT_THRESHOLD_TIMEOUT_SECONDS,
+        }
+    end
+end
+
+local function ApplyPendingLootThreshold()
+    local pending = SLM.pendingLootThreshold
+    if not pending then
+        return
+    end
+    if GetTime() > pending.expiresAt then
+        SLM.pendingLootThreshold = nil
+        return
+    end
+    if GetLootMethod() ~= pending.lootMethod then
+        return
+    end
+
+    SLM.pendingLootThreshold = nil
+    local currentThreshold = GetLootThreshold()
+    local settings = GetMasterLootSettings()
+    settings.previousLootThreshold = nil
+    if currentThreshold ~= pending.threshold then
+        if pending.lootMethod == "master" then
+            settings.previousLootThreshold = currentThreshold
+        end
+        SetLootThreshold(pending.threshold)
+    end
+end
+
+local function UpdateLootThresholdButton()
+    if not SLM.lootThresholdButton then
+        return
+    end
+
+    local settings = GetMasterLootSettings()
+    for _, option in ipairs(LOOT_THRESHOLD_OPTIONS) do
+        if option.value == settings.lootThreshold then
+            SLM.lootThresholdButton:SetText("Schwelle: " .. option.short)
+        end
+    end
+    if settings.locked then
+        SLM.lootThresholdButton:Disable()
+    else
+        SLM.lootThresholdButton:Enable()
+    end
+end
+
+local function ShowLootThresholdMenu(button)
+    if not SLM.lootThresholdMenuFrame then
+        SLM.lootThresholdMenuFrame = CreateFrame("Frame", "SkyvasLootmasterLootThresholdMenu", UIParent, "UIDropDownMenuTemplate")
+    end
+
+    local settings = GetMasterLootSettings()
+    local menu = {
+        { text = "Plünderschwelle als PM", isTitle = true, notCheckable = true },
+    }
+    for _, option in ipairs(LOOT_THRESHOLD_OPTIONS) do
+        table.insert(menu, {
+            text = option.label,
+            checked = option.value == settings.lootThreshold,
+            func = function()
+                settings.lootThreshold = option.value
+                SaveSession()
+                UpdateLootThresholdButton()
+            end,
+        })
+    end
+
+    EasyMenu(menu, SLM.lootThresholdMenuFrame, button, 0, 0, "MENU")
+end
+
 local function ToggleMasterLootFromTitle()
+    local settings = GetMasterLootSettings()
     if IsPlayerMasterLooter() then
+        RequestLootThreshold("group", settings.previousLootThreshold)
         if SetLootMethod then
             SetLootMethod("group")
         end
     else
+        RequestLootThreshold("master", settings.lootThreshold)
         SetMasterLootTo(UnitName("player"), "player", 0)
     end
 
@@ -2408,6 +2726,7 @@ function UpdateMasterLootSettingsView()
     SLM.masterLootShardInput:SetText(settings.shardTarget or "")
     SLM.autoInviteInput:SetText(settings.autoInviteKeyword or "")
     UpdateMasterLootShardCounterText()
+    UpdateLootThresholdButton()
     if settings.locked then
         SLM.masterLootTargetInput:ClearFocus()
         SLM.masterLootShardInput:ClearFocus()
@@ -2991,6 +3310,17 @@ local function CreateDialog()
     masterLootTargetLabel:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 28, -130)
     masterLootTargetLabel:SetText("Loot")
 
+    -- Sits in the free space next to the "Loot" label, so the window keeps its size.
+    local lootThresholdButton = CreateButton(settingsFrame, "SkyvasLootmasterLootThresholdButton", "Schwelle: -", 108)
+    lootThresholdButton:SetHeight(16)
+    lootThresholdButton:SetPoint("TOPRIGHT", settingsFrame, "TOPLEFT", 194, -128)
+    lootThresholdButton:SetNormalFontObject(GameFontNormalSmall)
+    lootThresholdButton:SetHighlightFontObject(GameFontHighlightSmall)
+    lootThresholdButton:SetDisabledFontObject(GameFontDisableSmall)
+    lootThresholdButton:SetScript("OnClick", function(self)
+        ShowLootThresholdMenu(self)
+    end)
+
     local masterLootTargetInput = CreateFrame("EditBox", "SkyvasLootmasterMasterLootTargetInput", settingsFrame, "InputBoxTemplate")
     masterLootTargetInput:SetPoint("TOPLEFT", masterLootTargetLabel, "BOTTOMLEFT", -4, -6)
     masterLootTargetInput:SetWidth(170)
@@ -3072,6 +3402,7 @@ local function CreateDialog()
     SLM.assistantWhisperButton = assistantWhisperButton
     SLM.itemStatsButton = itemStatsButton
     SLM.masterLootTargetInput = masterLootTargetInput
+    SLM.lootThresholdButton = lootThresholdButton
     SLM.masterLootShardLabel = masterLootShardLabel
     SLM.masterLootShardInput = masterLootShardInput
     SLM.autoInviteInput = autoInviteInput
@@ -3311,22 +3642,63 @@ local function HookItemShortcutButton(button)
 end
 
 local function InstallItemShortcut()
-    local frameCount = NUM_CONTAINER_FRAMES or 13
-    local slotCount = MAX_CONTAINER_ITEMS or 36
+    local maxBagSlots = 24
 
-    for frameIndex = 1, frameCount do
-        for slotIndex = 1, slotCount do
-            HookItemShortcutButton(_G["ContainerFrame" .. frameIndex .. "Item" .. slotIndex])
+    -- Blizzard's container buttons are static, so scanning them once is enough.
+    if not SLM.blizzardShortcutScanComplete then
+        local frameCount = NUM_CONTAINER_FRAMES or 13
+
+        for frameIndex = 1, frameCount do
+            for slotIndex = 1, maxBagSlots do
+                HookItemShortcutButton(_G["ContainerFrame" .. frameIndex .. "Item" .. slotIndex])
+            end
         end
+
+        SLM.blizzardShortcutScanComplete = true
     end
 
+    -- ElvUI creates the individual bag tables lazily. Walking the actual
+    -- container avoids hundreds of unnecessary global name lookups.
+    local elvContainer = _G["ElvUI_ContainerFrame"]
+    if elvContainer and elvContainer.Bags then
+        for bag = 0, 4 do
+            local elvBag = elvContainer.Bags[bag]
+            if elvBag then
+                for slot = 1, math.min(GetContainerNumSlots(bag) or 0, maxBagSlots) do
+                    HookItemShortcutButton(elvBag[slot])
+                end
+            end
+        end
+        return
+    end
+
+    -- Compatibility fallback for older ElvUI versions without a public Bags table.
     for bag = 0, 4 do
-        for slot = 1, slotCount do
+        for slot = 1, math.min(GetContainerNumSlots(bag) or 0, maxBagSlots) do
             HookItemShortcutButton(_G["ElvUI_ContainerFrameBag" .. bag .. "Slot" .. slot])
             HookItemShortcutButton(_G["ElvUI_ContainerFrameBag" .. bag .. "Item" .. slot])
             HookItemShortcutButton(_G["ElvUI_Bag" .. bag .. "Slot" .. slot])
         end
     end
+end
+
+local function RunScheduledItemShortcutInstall(self, elapsed)
+    SLM.itemShortcutInstallDelay = (SLM.itemShortcutInstallDelay or 0) - elapsed
+    if SLM.itemShortcutInstallDelay <= 0 then
+        SLM.itemShortcutInstallDelay = nil
+        self:SetScript("OnUpdate", nil)
+        InstallItemShortcut()
+    end
+end
+
+local function ScheduleItemShortcutInstall(delay)
+    SLM.itemShortcutInstallDelay = delay or 0.05
+
+    if not SLM.itemShortcutTimerFrame then
+        SLM.itemShortcutTimerFrame = CreateFrame("Frame")
+    end
+
+    SLM.itemShortcutTimerFrame:SetScript("OnUpdate", RunScheduledItemShortcutInstall)
 end
 
 SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addonSender)
@@ -3342,7 +3714,11 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
 
     if event == "PLAYER_LOGIN" then
         SLM.wasInRaidGroup = IsInRaidGroup() and true or false
+        if not SLM.wasInRaidGroup and SkyvasLootmasterDB.lastRaidCharacter == GetCharacterKey() then
+            SLM.raidRestoreUntil = GetTime() + LOGIN_RAID_RESTORE_SECONDS
+        end
         InstallItemShortcut()
+        ScheduleItemShortcutInstall(0.5)
         InstallWishlistLinkHook()
         InstallChatItemShortcut()
         RegisterVersionMessagePrefix()
@@ -3351,13 +3727,16 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
     end
 
     if event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_DIFFICULTY_CHANGED" or event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS" or event == "ZONE_CHANGED_NEW_AREA" or event == "INSTANCE_DIFFICULTY_CHANGED" then
+        if event == "PLAYER_ENTERING_WORLD" then
+            ScheduleItemShortcutInstall(0.5)
+        end
         UpdateHeroicIcon()
         ScheduleHeroicIconUpdate()
         return
     end
 
     if event == "BAG_OPEN" then
-        InstallItemShortcut()
+        ScheduleItemShortcutInstall(0.05)
         return
     end
 
@@ -3368,18 +3747,24 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
 
     if event == "RAID_ROSTER_UPDATE" then
         HandleRaidRosterUpdate()
+        if SLM.masterLootWindowOpen and SLM.masterLootFallbackDialog and SLM.masterLootFallbackDialog:IsShown() then
+            RefreshMasterLootFallbackDialog()
+        end
         UpdateMasterLootIcon()
         UpdateHeroicIcon()
         return
     end
 
     if event == "PARTY_LOOT_METHOD_CHANGED" then
+        CloseMasterLootSelectionIfNotMasterLooter()
+        ApplyPendingLootThreshold()
         UpdateMasterLootIcon()
         UpdateHeroicIcon()
         return
     end
 
     if event == "PLAYER_LOGOUT" then
+        SkyvasLootmasterDB.lastRaidCharacter = SLM.wasInRaidGroup and GetCharacterKey() or nil
         SaveSession()
         return
     end
@@ -3390,11 +3775,29 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
     end
 
     if event == "LOOT_OPENED" then
+        SLM.masterLootWindowOpen = true
+        ForgetLootAttemptSlots()
+        -- A dialog left over from an earlier attempt would show an outdated player list.
+        SLM.masterLootSelectionPending = false
+        if SLM.masterLootFallbackDialog then
+            SLM.masterLootFallbackDialog:Hide()
+        end
         HandleMasterLootOpened()
         return
     end
 
+    if event == "LOOT_SLOT_CLEARED" then
+        HandleLootSlotCleared(message)
+        return
+    end
+
+    if event == "CHAT_MSG_LOOT" then
+        HandleLootMessage(message)
+        return
+    end
+
     if event == "LOOT_CLOSED" then
+        SLM.masterLootWindowOpen = false
         CancelMasterLootAssignments()
         return
     end
@@ -3464,6 +3867,8 @@ SLM:RegisterEvent("BAG_OPEN")
 SLM:RegisterEvent("TRADE_SHOW")
 SLM:RegisterEvent("LOOT_OPENED")
 SLM:RegisterEvent("LOOT_CLOSED")
+SLM:RegisterEvent("LOOT_SLOT_CLEARED")
+SLM:RegisterEvent("CHAT_MSG_LOOT")
 SLM:RegisterEvent("UI_INFO_MESSAGE")
 SLM:RegisterEvent("CHAT_MSG_RAID_WARNING")
 SLM:RegisterEvent("CHAT_MSG_SYSTEM")
