@@ -16,7 +16,6 @@ SLM.pendingTradePlayerName = nil
 SLM.shortcutHookedButtons = {}
 SLM.currentView = "loot"
 SLM.wishlistRows = {}
-SLM.linkHooked = false
 
 local UpdateDialog
 local UpdateWishlistView
@@ -1015,20 +1014,6 @@ local function AddWishlistItem(itemText)
 
     table.insert(GetWishlist(), itemText)
     SaveSession()
-end
-
-local function InstallWishlistLinkHook()
-    if SLM.linkHooked or not hooksecurefunc or not ChatEdit_InsertLink then
-        return
-    end
-
-    hooksecurefunc("ChatEdit_InsertLink", function(link)
-        if SLM.currentView == "wishlist" and SLM.wishlistInput and SLM.wishlistInput:HasFocus() and link then
-            SLM.wishlistInput:Insert(link)
-        end
-    end)
-
-    SLM.linkHooked = true
 end
 
 local function AddWishlistItemLink(itemLink)
@@ -3021,6 +3006,41 @@ local function RemoveWishlistItem(index)
     end
 end
 
+function SLM.RemoveWishlistItemById(itemId)
+    for index, wishlistEntry in ipairs(GetWishlist()) do
+        if ExtractItemId(wishlistEntry) == itemId then
+            RemoveWishlistItem(index)
+            break
+        end
+    end
+    UpdateWishlistView()
+end
+
+function SLM.ShowWishlistContextMenu(row, itemText)
+    if not SLM.wishlistContextMenuFrame then
+        SLM.wishlistContextMenuFrame = CreateFrame("Frame", "SkyvasLootmasterWishlistContextMenu", UIParent, "UIDropDownMenuTemplate")
+    end
+
+    EasyMenu({
+        { text = itemText, isTitle = true, notCheckable = true },
+        {
+            text = "Remove",
+            notCheckable = true,
+            func = function()
+                -- The list may have changed while the menu was open, so the entry is looked up again.
+                for index, wishlistEntry in ipairs(GetWishlist()) do
+                    if wishlistEntry == itemText then
+                        RemoveWishlistItem(index)
+                        break
+                    end
+                end
+                UpdateWishlistView()
+            end,
+        },
+        { text = "Cancel", notCheckable = true },
+    }, SLM.wishlistContextMenuFrame, row, 0, 0, "MENU")
+end
+
 local function ClearWishlistRows()
     for _, row in ipairs(SLM.wishlistRows) do
         row:Hide()
@@ -3038,11 +3058,16 @@ local function GetWishlistRow(index)
     row.text = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     row.text:SetAllPoints(row)
     row.text:SetJustifyH("LEFT")
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     SLM.wishlistRows[index] = row
     return row
 end
 
 function UpdateWishlistView()
+    if SLM.RefreshLootBrowser then
+        SLM.RefreshLootBrowser()
+    end
+
     if not SLM.wishlistFrame then
         return
     end
@@ -3072,15 +3097,18 @@ function UpdateWishlistView()
             row.text:SetTextColor(1, 1, 1)
             row:SetScript("OnEnter", function(self)
                 if string.find(itemText, "|Hitem:") then
-                    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-                    GameTooltip:SetHyperlink(itemText)
-                    GameTooltip:Show()
+                    SLM.ShowItemTooltip(self, itemText)
                 end
             end)
             row:SetScript("OnLeave", function()
                 GameTooltip:Hide()
             end)
-            row:SetScript("OnClick", function(self)
+            row:SetScript("OnClick", function(self, button)
+                if button == "RightButton" then
+                    SLM.ShowWishlistContextMenu(self, itemText)
+                    return
+                end
+
                 local now = GetTime()
                 if not self.lastClickTime or now - self.lastClickTime > 0.35 then
                     self.lastClickTime = now
@@ -4226,42 +4254,26 @@ local function CreateDialog()
 
     local wishlistScroll = CreateFrame("ScrollFrame", "SkyvasLootmasterWishlistScrollFrame", wishlistFrame, "UIPanelScrollFrameTemplate")
     wishlistScroll:SetPoint("TOPLEFT", wishlistFrame, "TOPLEFT", 24, -62)
-    wishlistScroll:SetPoint("BOTTOMRIGHT", wishlistFrame, "BOTTOMRIGHT", -42, 112)
+    wishlistScroll:SetPoint("BOTTOMRIGHT", wishlistFrame, "BOTTOMRIGHT", -42, 102)
 
     local wishlistContent = CreateFrame("Frame", "SkyvasLootmasterWishlistContent", wishlistScroll)
     wishlistContent:SetWidth(150)
     wishlistContent:SetHeight(50)
     wishlistScroll:SetScrollChild(wishlistContent)
 
-    local wishlistInput = CreateFrame("EditBox", "SkyvasLootmasterWishlistInput", wishlistFrame, "InputBoxTemplate")
-    wishlistInput:SetPoint("BOTTOMLEFT", wishlistFrame, "BOTTOMLEFT", 24, 84)
-    wishlistInput:SetWidth(175)
-    wishlistInput:SetHeight(20)
-    wishlistInput:SetAutoFocus(false)
-
-    local wishlistAddButton = CreateButton(wishlistFrame, "SkyvasLootmasterWishlistAddButton", "+", 52)
-    wishlistAddButton:SetPoint("BOTTOMLEFT", wishlistFrame, "BOTTOMLEFT", 55, 56)
-    wishlistAddButton:SetScript("OnClick", function()
-        AddWishlistItem(wishlistInput:GetText())
-        wishlistInput:SetText("")
-        UpdateWishlistView()
-    end)
-
-    wishlistInput:SetScript("OnEnterPressed", function(self)
-        AddWishlistItem(self:GetText())
-        self:SetText("")
-        self:ClearFocus()
-        UpdateWishlistView()
-    end)
-    wishlistInput:SetScript("OnEscapePressed", function(self)
-        self:ClearFocus()
-    end)
-
-    local wishlistResetButton = CreateButton(wishlistFrame, "SkyvasLootmasterWishlistResetButton", "Reset", 52)
-    wishlistResetButton:SetPoint("LEFT", wishlistAddButton, "RIGHT", 6, 0)
+    local wishlistResetButton = CreateButton(wishlistFrame, "SkyvasLootmasterWishlistResetButton", "Reset", 72)
+    wishlistResetButton:SetPoint("BOTTOMLEFT", wishlistFrame, "BOTTOMLEFT", 38, 56)
     wishlistResetButton:SetScript("OnClick", function()
         ConfirmResetWishlist()
     end)
+
+    local wishlistBrowseButton = CreateButton(wishlistFrame, "SkyvasLootmasterWishlistBrowseButton", "Browse", 72)
+    wishlistBrowseButton:SetPoint("LEFT", wishlistResetButton, "RIGHT", 6, 0)
+    wishlistBrowseButton:SetScript("OnClick", function()
+        SLM.ToggleLootBrowser()
+    end)
+    Style.SetBorderColor(wishlistBrowseButton.box, Style.accent)
+    Style.AddTooltip(wishlistBrowseButton, "Loot Browser", "Browse the loot of all bosses and put items on the wishlist.")
 
     local wishlistSoundButton = Style.CreateCheckButton(wishlistFrame, "SkyvasLootmasterWishlistSoundButton")
     wishlistSoundButton:SetPoint("BOTTOMLEFT", wishlistFrame, "BOTTOMLEFT", 56, 28)
@@ -4453,7 +4465,6 @@ local function CreateDialog()
     Style.SetBorderColor(announceButton.box, Style.accent)
     Style.SkinScrollBar(scroll)
     Style.SkinScrollBar(wishlistScroll)
-    Style.SkinInput(wishlistInput)
     Style.SkinInput(masterLootTargetInput)
     Style.SkinInput(masterLootShardInput)
     Style.SkinInput(autoInviteInput)
@@ -4480,7 +4491,6 @@ local function CreateDialog()
     SLM.content = content
     SLM.wishlistScroll = wishlistScroll
     SLM.wishlistContent = wishlistContent
-    SLM.wishlistInput = wishlistInput
     SLM.masterLootEnabledButton = masterLootEnabledButton
     SLM.masterLootLockButton = masterLootLockButton
     SLM.assistantWhisperButton = assistantWhisperButton
@@ -4791,7 +4801,6 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
     if event == "ADDON_LOADED" then
         if message == ADDON_FOLDER or message == "SkyvasLootmaster" then
             RestoreSession()
-            InstallWishlistLinkHook()
             InstallChatItemShortcut()
             RegisterVersionMessagePrefix()
         end
@@ -4805,7 +4814,6 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
         end
         InstallItemShortcut()
         ScheduleItemShortcutInstall(0.5)
-        InstallWishlistLinkHook()
         InstallChatItemShortcut()
         RegisterVersionMessagePrefix()
         UpdateHeroicIcon()
@@ -4973,3 +4981,11 @@ SLM:RegisterEvent("CHAT_MSG_RAID_WARNING")
 SLM:RegisterEvent("CHAT_MSG_SYSTEM")
 SLM:RegisterEvent("CHAT_MSG_WHISPER")
 SLM:RegisterEvent("CHAT_MSG_ADDON")
+
+-- Used by LootBrowser.lua.
+SLM.Style = Style
+SLM.CreateButton = CreateButton
+SLM.GetWishlistSettings = GetWishlistSettings
+SLM.AddWishlistItem = AddWishlistItem
+SLM.WishlistContainsItem = WishlistContainsItem
+SLM.UpdateWishlistView = UpdateWishlistView

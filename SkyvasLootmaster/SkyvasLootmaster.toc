@@ -3,6 +3,7 @@
 ## Notes: Loot roll helper for WoW 3.3.5 raids.
 ## Author: Skyva
 ## Version: 1.2.0
+## X-Credits: Loot data from AtlasLoot Enhanced by Hegarol, Daviesh, Lag and many others (GPL v2)
 ## SavedVariables: SkyvasLootmasterDB
 
 SkyvasLootmaster.xml

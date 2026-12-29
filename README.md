@@ -15,6 +15,11 @@
   - Rolls können über das Kontextmenü bearbeitet werden (verschieben, löschen, als gewinner markieren)
 - Wishlist mit Visual und optionalem Sound Effekt, wenn ein betroffenes Items verrollt wird.
   - Wishlist ist Charakter-spezifisch
+  - Rechtsklick auf ein Item öffnet ein Kontextmenü zum Entfernen
+  - Loot Browser ("Browse"): Loot aller Bosse, Sets, Fraktionen usw. durchstöbern und durchsuchen
+    - Doppelklick auf ein Item setzt es auf die Wishlist bzw. entfernt es wieder
+    - Optional: "Only WotLK level 80 loot" zeigt nur WotLK-Schlachtzüge, WotLK-Instanzen (Items ab 80), T7 bis T10 und WotLK-Berufe
+    - Atlasloot muss dafür nicht installiert sein
 - History mit dem gedroppten Loot pro Boss (ab Episch, möglichst ohne Trash)
   - Ein Spieler in der Gruppe mit dem Addon muss den Boss anlooten
   - Optional: Einträge werden im Raid bzw. in der Gruppe mit allen geteilt, die das Addon haben (standardmäßig aktiviert)
@@ -47,3 +52,6 @@
 - Neue Funktionen sind aktuell nicht geplant.
 - Abgelehnte Funktionen
   - Elvui Skin: Für die meisten Anwender zu kompliziert zum Aktivieren, da für die Integration auch das ElvUI Addon aktualisiert werden muss.
+
+# Credits
+- Die Loot-Daten im Loot Browser stammen aus [AtlasLoot Enhanced](http://www.atlasloot.net) v5.11.04 von Hegarol, Daviesh, Lag, Cellelach, Asurn, Pernicus und vielen anderen. Sie stehen unter der GPL v2 (siehe SkyvasLootmaster/LICENSE-AtlasLoot.txt).
