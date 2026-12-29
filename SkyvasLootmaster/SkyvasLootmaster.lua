@@ -1,5 +1,5 @@
 local ADDON_FOLDER = ...
-local ADDON_VERSION = (GetAddOnMetadata and GetAddOnMetadata(ADDON_FOLDER or "SkyvasLootmaster", "Version")) or "1.2.0"
+local ADDON_VERSION = (GetAddOnMetadata and GetAddOnMetadata(ADDON_FOLDER or "SkyvasLootmaster", "Version")) or "1.2.1"
 local ADDON_MESSAGE_PREFIX = "SkyvasLM"
 
 SkyvasLootmasterDB = SkyvasLootmasterDB or {}
@@ -13,7 +13,6 @@ SLM.loaded = false
 SLM.recentWins = {}
 SLM.pendingTradeItems = {}
 SLM.pendingTradePlayerName = nil
-SLM.shortcutHookedButtons = {}
 SLM.currentView = "loot"
 SLM.wishlistRows = {}
 
@@ -4680,121 +4679,39 @@ local function IsItemShortcut(mouseButton)
     return mouseButton == "RightButton" and IsAltKeyDown() and IsControlKeyDown()
 end
 
-local function GetBagSlotFromButton(button)
-    if not button then
-        return nil, nil
-    end
-
-    local parent = button:GetParent()
-    local bag = button.bagID or button.BagID or button.bag or button.Bag
-    local slot = button.slotID or button.SlotID or button.slot or button.Slot
-    local name = button:GetName()
-
-    if name and (not bag or not slot) then
-        local nameBag, nameSlot = string.match(name, "Bag(%d+)Slot(%d+)")
-        if not nameBag or not nameSlot then
-            nameBag, nameSlot = string.match(name, "Bag(%d+)Item(%d+)")
-        end
-        bag = bag or tonumber(nameBag)
-        slot = slot or tonumber(nameSlot)
-    end
-
-    if not slot then
-        slot = button:GetID()
-    end
-
-    if not bag and parent then
-        bag = parent.bagID or parent.BagID or parent.bag or parent.Bag or parent:GetID()
-    end
-
-    return tonumber(bag), tonumber(slot)
-end
-
-local function HandleItemShortcutButton(button, mouseButton)
+local function HandleBagItemClick(button, mouseButton)
     if not IsItemShortcut(mouseButton) then
         return
     end
 
-    local bag, slot = GetBagSlotFromButton(button)
-    if bag and slot then
-        local itemLink = GetContainerItemLink(bag, slot)
-        local now = GetTime()
-        if SLM.lastShortcutItemLink == itemLink and SLM.lastShortcutTime and now - SLM.lastShortcutTime < 0.08 then
-            return
-        end
-        SLM.lastShortcutItemLink = itemLink
-        SLM.lastShortcutTime = now
-        HandleItemShortcut(itemLink)
-    end
-end
-
-local function HookItemShortcutButton(button)
-    if button and not SLM.shortcutHookedButtons[button] then
-        button:HookScript("OnMouseUp", function(self, mouseButton)
-            HandleItemShortcutButton(self, mouseButton)
-        end)
-        SLM.shortcutHookedButtons[button] = true
-    end
-end
-
-local function InstallItemShortcut()
-    local maxBagSlots = 24
-
-    -- Blizzard's container buttons are static, so scanning them once is enough.
-    if not SLM.blizzardShortcutScanComplete then
-        local frameCount = NUM_CONTAINER_FRAMES or 13
-
-        for frameIndex = 1, frameCount do
-            for slotIndex = 1, maxBagSlots do
-                HookItemShortcutButton(_G["ContainerFrame" .. frameIndex .. "Item" .. slotIndex])
-            end
-        end
-
-        SLM.blizzardShortcutScanComplete = true
-    end
-
-    -- ElvUI creates the individual bag tables lazily. Walking the actual
-    -- container avoids hundreds of unnecessary global name lookups.
-    local elvContainer = _G["ElvUI_ContainerFrame"]
-    if elvContainer and elvContainer.Bags then
-        for bag = 0, 4 do
-            local elvBag = elvContainer.Bags[bag]
-            if elvBag then
-                for slot = 1, math.min(GetContainerNumSlots(bag) or 0, maxBagSlots) do
-                    HookItemShortcutButton(elvBag[slot])
-                end
-            end
-        end
+    -- Bag buttons always carry their slot as ID and the bag as parent ID.
+    -- Blizzard's own click handlers rely on this, so Bagnon and ElvUI follow it.
+    local parent = button:GetParent()
+    local itemLink = parent and GetContainerItemLink(parent:GetID(), button:GetID())
+    if not itemLink then
         return
     end
 
-    -- Compatibility fallback for older ElvUI versions without a public Bags table.
-    for bag = 0, 4 do
-        for slot = 1, math.min(GetContainerNumSlots(bag) or 0, maxBagSlots) do
-            HookItemShortcutButton(_G["ElvUI_ContainerFrameBag" .. bag .. "Slot" .. slot])
-            HookItemShortcutButton(_G["ElvUI_ContainerFrameBag" .. bag .. "Item" .. slot])
-            HookItemShortcutButton(_G["ElvUI_Bag" .. bag .. "Slot" .. slot])
-        end
+    local now = GetTime()
+    if SLM.lastShortcutItemLink == itemLink and SLM.lastShortcutTime and now - SLM.lastShortcutTime < 0.08 then
+        return
     end
+    SLM.lastShortcutItemLink = itemLink
+    SLM.lastShortcutTime = now
+    HandleItemShortcut(itemLink)
 end
 
-local function RunScheduledItemShortcutInstall(self, elapsed)
-    SLM.itemShortcutInstallDelay = (SLM.itemShortcutInstallDelay or 0) - elapsed
-    if SLM.itemShortcutInstallDelay <= 0 then
-        SLM.itemShortcutInstallDelay = nil
-        self:SetScript("OnUpdate", nil)
-        InstallItemShortcut()
-    end
-end
-
-local function ScheduleItemShortcutInstall(delay)
-    SLM.itemShortcutInstallDelay = delay or 0.05
-
-    if not SLM.itemShortcutTimerFrame then
-        SLM.itemShortcutTimerFrame = CreateFrame("Frame")
+-- Every button based on ContainerFrameItemButtonTemplate (Blizzard, Bagnon, ElvUI)
+-- ends up in one of these two functions, no matter when it was created.
+-- Lootable containers can take the normal click path even with modifiers held.
+local function InstallBagItemShortcut()
+    if SLM.bagItemShortcutHooked then
+        return
     end
 
-    SLM.itemShortcutTimerFrame:SetScript("OnUpdate", RunScheduledItemShortcutInstall)
+    hooksecurefunc("ContainerFrameItemButton_OnModifiedClick", HandleBagItemClick)
+    hooksecurefunc("ContainerFrameItemButton_OnClick", HandleBagItemClick)
+    SLM.bagItemShortcutHooked = true
 end
 
 SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addonSender)
@@ -4812,8 +4729,7 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
         if not SLM.wasInRaidGroup and SkyvasLootmasterDB.lastRaidCharacter == GetCharacterKey() then
             SLM.raidRestoreUntil = GetTime() + LOGIN_RAID_RESTORE_SECONDS
         end
-        InstallItemShortcut()
-        ScheduleItemShortcutInstall(0.5)
+        InstallBagItemShortcut()
         InstallChatItemShortcut()
         RegisterVersionMessagePrefix()
         UpdateHeroicIcon()
@@ -4821,16 +4737,8 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
     end
 
     if event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_DIFFICULTY_CHANGED" or event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS" or event == "ZONE_CHANGED_NEW_AREA" or event == "INSTANCE_DIFFICULTY_CHANGED" then
-        if event == "PLAYER_ENTERING_WORLD" then
-            ScheduleItemShortcutInstall(0.5)
-        end
         UpdateHeroicIcon()
         ScheduleHeroicIconUpdate()
-        return
-    end
-
-    if event == "BAG_OPEN" then
-        ScheduleItemShortcutInstall(0.05)
         return
     end
 
@@ -4969,7 +4877,6 @@ SLM:RegisterEvent("INSTANCE_DIFFICULTY_CHANGED")
 SLM:RegisterEvent("PLAYER_LOGOUT")
 SLM:RegisterEvent("RAID_ROSTER_UPDATE")
 SLM:RegisterEvent("PARTY_LOOT_METHOD_CHANGED")
-SLM:RegisterEvent("BAG_OPEN")
 SLM:RegisterEvent("TRADE_SHOW")
 SLM:RegisterEvent("LOOT_OPENED")
 SLM:RegisterEvent("UNIT_SPELLCAST_SENT")
