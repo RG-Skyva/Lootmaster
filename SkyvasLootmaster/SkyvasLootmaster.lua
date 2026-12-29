@@ -1,5 +1,5 @@
 local ADDON_FOLDER = ...
-local ADDON_VERSION = (GetAddOnMetadata and GetAddOnMetadata(ADDON_FOLDER or "SkyvasLootmaster", "Version")) or "1.1.1"
+local ADDON_VERSION = (GetAddOnMetadata and GetAddOnMetadata(ADDON_FOLDER or "SkyvasLootmaster", "Version")) or "1.2.0"
 local ADDON_MESSAGE_PREFIX = "SkyvasLM"
 
 SkyvasLootmasterDB = SkyvasLootmasterDB or {}
@@ -25,25 +25,242 @@ local CreateButton
 local SmallHeaderFont
 local HandleMasterLootOpened
 local RefreshMasterLootFallbackDialog
+local VIEW_TAB_WIDTH = 22
+local VIEW_TAB_HEIGHT = 68
 local WIN_TRADE_WINDOW_SECONDS = 300
 local ROLL_WINDOW_SECONDS = 300
 local LOGIN_RAID_RESTORE_SECONDS = 10
 local LOOT_THRESHOLD_TIMEOUT_SECONDS = 5
 local LOOT_CONFIRM_TIMEOUT_SECONDS = 5
 local LOOT_THRESHOLD_OPTIONS = {
-    { label = "Unverändert", short = "-" },
-    { value = 2, label = "Grün", short = "Grün" },
-    { value = 3, label = "Blau", short = "Blau" },
-    { value = 4, label = "Episch", short = "Episch" },
+    { label = "Unchanged", short = "-" },
+    { value = 2, label = "Green", short = "Green" },
+    { value = 3, label = "Blue", short = "Blue" },
+    { value = 4, label = "Epic", short = "Epic" },
 }
 local SHARD_ITEM_IDS = {
     [45038] = true,
     [50274] = true,
 }
 
+-- Flat look shared by all windows. Everything is drawn with plain color textures, so no image files are needed.
+local Style = {
+    boxes = {},
+    edgeSize = 1,
+    window = { 0.07, 0.07, 0.09, 0.85 },
+    header = { 1, 1, 1, 0.05 },
+    inactiveTab = { 0.12, 0.12, 0.15, 0.85 },
+    field = { 0.03, 0.03, 0.04, 1 },
+    border = { 0.27, 0.27, 0.32, 1 },
+    accent = { 0.85, 0.65, 0.13, 1 },
+    button = { 0.16, 0.16, 0.20, 1 },
+    pushed = { 0.10, 0.10, 0.13, 1 },
+    disabled = { 0.10, 0.10, 0.12, 1 },
+    glyph = { 0.75, 0.75, 0.78, 1 },
+}
+
+-- Thickness of a line in whole screen pixels, otherwise thin lines vanish at small UI scales.
+function Style.GetEdgeSize()
+    local resolution = GetCVar and GetCVar("gxResolution")
+    local screenHeight = tonumber(string.match(resolution or "", "%d+x(%d+)"))
+    local scale = UIParent:GetEffectiveScale()
+    if not screenHeight or screenHeight <= 0 or not scale or scale <= 0 then
+        return 1
+    end
+
+    local pixel = 768 / screenHeight / scale
+    return math.max(1, math.floor(1 / pixel + 0.5)) * pixel
+end
+
+function Style.ApplyEdgeSize(box)
+    box.top:SetHeight(Style.edgeSize)
+    box.bottom:SetHeight(Style.edgeSize)
+    box.left:SetWidth(Style.edgeSize)
+    box.right:SetWidth(Style.edgeSize)
+end
+
+-- Called when a window opens. Only does work after the UI scale or resolution has changed.
+function Style.Refresh()
+    local edgeSize = Style.GetEdgeSize()
+    if edgeSize == Style.edgeSize then
+        return
+    end
+
+    Style.edgeSize = edgeSize
+    for _, box in ipairs(Style.boxes) do
+        Style.ApplyEdgeSize(box)
+    end
+end
+
+function Style.SetColor(texture, color)
+    texture:SetTexture(color[1], color[2], color[3], color[4])
+end
+
+function Style.SetBorderColor(box, color)
+    Style.SetColor(box.top, color)
+    Style.SetColor(box.bottom, color)
+    Style.SetColor(box.left, color)
+    Style.SetColor(box.right, color)
+end
+
+-- Places a texture inside its frame, with the given distances to the frame's edges.
+function Style.Inset(texture, frame, left, right, top, bottom)
+    texture:ClearAllPoints()
+    texture:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -top)
+    texture:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -right, bottom)
+end
+
+function Style.AddBox(frame, fillColor, left, right, top, bottom)
+    left, right, top, bottom = left or 0, right or 0, top or 0, bottom or 0
+    local box = {}
+
+    if fillColor then
+        box.fill = frame:CreateTexture(nil, "BACKGROUND")
+        Style.SetColor(box.fill, fillColor)
+        Style.Inset(box.fill, frame, left, right, top, bottom)
+    end
+
+    for _, side in ipairs({ "top", "bottom", "left", "right" }) do
+        box[side] = frame:CreateTexture(nil, "OVERLAY")
+    end
+    box.top:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -top)
+    box.top:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -right, -top)
+    box.bottom:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", left, bottom)
+    box.bottom:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -right, bottom)
+    box.left:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -top)
+    box.left:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", left, bottom)
+    box.right:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -right, -top)
+    box.right:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -right, bottom)
+
+    Style.SetBorderColor(box, Style.border)
+    Style.ApplyEdgeSize(box)
+    table.insert(Style.boxes, box)
+    return box
+end
+
+-- The client switches between these textures itself, so no extra scripts are needed.
+function Style.SetStateTexture(button, state, color, left, right, top, bottom)
+    local texture = button["Get" .. state .. "Texture"](button)
+    if not texture then
+        texture = button:CreateTexture(nil, "ARTWORK")
+        button["Set" .. state .. "Texture"](button, texture)
+    end
+    Style.SetColor(texture, color)
+    Style.Inset(texture, button, left, right, top, bottom)
+    return texture
+end
+
+function Style.SkinButton(button, left, right, top, bottom)
+    left, right, top, bottom = left or 0, right or 0, top or 0, bottom or 0
+    Style.SetStateTexture(button, "Normal", Style.button, left, right, top, bottom)
+    Style.SetStateTexture(button, "Pushed", Style.pushed, left, right, top, bottom)
+    Style.SetStateTexture(button, "Disabled", Style.disabled, left, right, top, bottom)
+    local highlight = Style.SetStateTexture(button, "Highlight", { 0.85, 0.65, 0.13, 0.25 }, left, right, top, bottom)
+    highlight:SetBlendMode("ADD")
+    button.box = Style.AddBox(button, nil, left, right, top, bottom)
+end
+
+function Style.AddArrow(button, pointsUp)
+    for row = 1, 4 do
+        local line = button:CreateTexture(nil, "OVERLAY")
+        Style.SetColor(line, Style.glyph)
+        line:SetWidth(row * 2)
+        line:SetHeight(1.2)
+        line:SetPoint("CENTER", button, "CENTER", 0, pointsUp and (2.5 - row) or (row - 2.5))
+    end
+end
+
+function Style.AddTooltip(frame, title, ...)
+    local lines = { ... }
+    frame:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText(title, 1, 1, 1)
+        for _, line in ipairs(lines) do
+            GameTooltip:AddLine(line, 0.65, 0.65, 0.65, 1)
+        end
+        GameTooltip:Show()
+    end)
+    frame:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+end
+
+-- Extends the check button over its label, so the label shows the tooltip and can be clicked as well.
+function Style.AddCheckButtonTooltip(button, label, ...)
+    button:SetHitRectInsets(0, -label:GetStringWidth(), 0, 0)
+    Style.AddTooltip(button, label:GetText(), ...)
+end
+
+-- Text cannot react to the mouse itself, so an invisible frame lies on top of it.
+function Style.AddLabelTooltip(parent, label, title, ...)
+    local area = CreateFrame("Frame", nil, parent)
+    area:SetAllPoints(label)
+    area:EnableMouse(true)
+    Style.AddTooltip(area, title, ...)
+end
+
+function Style.CreateCheckButton(parent, name)
+    local button = CreateFrame("CheckButton", name, parent)
+    button:SetWidth(24)
+    button:SetHeight(24)
+    Style.AddBox(button, Style.field, 5, 5, 5, 5)
+    Style.SetStateTexture(button, "Checked", Style.accent, 8, 8, 8, 8)
+    local highlight = Style.SetStateTexture(button, "Highlight", { 0.85, 0.65, 0.13, 0.25 }, 5, 5, 5, 5)
+    highlight:SetBlendMode("ADD")
+    return button
+end
+
+function Style.HideTemplateTextures(frame)
+    for _, suffix in ipairs({ "Left", "Middle", "Right" }) do
+        local texture = _G[frame:GetName() .. suffix]
+        if texture then
+            texture:SetAlpha(0)
+        end
+    end
+end
+
+-- Must run after the input's own scripts are set, because SetScript would drop the hooks.
+function Style.SkinInput(input)
+    Style.HideTemplateTextures(input)
+    local box = Style.AddBox(input, Style.field, -5, 0, 0, 0)
+    input:HookScript("OnEditFocusGained", function()
+        Style.SetBorderColor(box, Style.accent)
+    end)
+    input:HookScript("OnEditFocusLost", function()
+        Style.SetBorderColor(box, Style.border)
+    end)
+end
+
+function Style.SkinDropdown(dropdown)
+    Style.HideTemplateTextures(dropdown)
+    Style.AddBox(dropdown, Style.field, 16, 16, 2, 8)
+    local button = _G[dropdown:GetName() .. "Button"]
+    Style.SkinButton(button, 0, 0, 1, 1)
+    Style.AddArrow(button, false)
+end
+
+function Style.SkinScrollBar(scroll)
+    local bar = _G[scroll:GetName() .. "ScrollBar"]
+    local upButton = _G[bar:GetName() .. "ScrollUpButton"]
+    local downButton = _G[bar:GetName() .. "ScrollDownButton"]
+    Style.SkinButton(upButton)
+    Style.AddArrow(upButton, true)
+    Style.SkinButton(downButton)
+    Style.AddArrow(downButton, false)
+
+    local track = bar:CreateTexture(nil, "BACKGROUND")
+    Style.SetColor(track, Style.field)
+    Style.Inset(track, bar, 5, 5, 2, 2)
+
+    local thumb = bar:GetThumbTexture()
+    Style.SetColor(thumb, Style.border)
+    thumb:SetWidth(6)
+end
+
+-- The window is English, but everything sent to the raid stays German (chatLabel).
 local GROUP_ORDER = {
     { key = "UlduarMount", label = "Ulduar Mount", range = "50%-100%" },
-    { key = "FR", label = "Fokus", range = "101-200" },
+    { key = "FR", label = "Focus", chatLabel = "Fokus", range = "101-200" },
     { key = "Main", label = "Main", range = "1-100" },
     { key = "Sec", label = "Second", range = "1-99" },
     { key = "Third", label = "Third", range = "1-98" },
@@ -87,7 +304,7 @@ local function ExtractSingleItemLink(message)
 end
 
 local function ExtractItemName(itemLink)
-    return string.match(itemLink or "", "%[([^%]]+)%]") or itemLink or "Unbekanntes Item"
+    return string.match(itemLink or "", "%[([^%]]+)%]") or itemLink or "Unknown item"
 end
 
 local function ExtractItemId(itemLink)
@@ -558,6 +775,9 @@ local function GetMasterLootSettings()
     if settings.itemStatsEnabled == nil then
         settings.itemStatsEnabled = false
     end
+    if settings.shareHistoryEnabled == nil then
+        settings.shareHistoryEnabled = true
+    end
     settings.lootTarget = settings.lootTarget or ""
     settings.shardTarget = settings.shardTarget or ""
     settings.shardAssignCount = tonumber(settings.shardAssignCount) or 0
@@ -589,6 +809,9 @@ local function SaveMasterLootSettings()
     if SLM.itemStatsButton then
         settings.itemStatsEnabled = SLM.itemStatsButton:GetChecked() and true or false
     end
+    if SLM.shareHistoryButton then
+        settings.shareHistoryEnabled = SLM.shareHistoryButton:GetChecked() and true or false
+    end
     if SLM.masterLootTargetInput then
         settings.lootTarget = SLM.masterLootTargetInput:GetText() or ""
     end
@@ -617,7 +840,7 @@ local function PrintVersionMessage(message)
 end
 
 local function GetShortPlayerName(playerName)
-    return string.match(playerName or "", "^[^-]+") or playerName or "Unbekannt"
+    return string.match(playerName or "", "^[^-]+") or playerName or "Unknown"
 end
 
 local function RegisterVersionMessagePrefix()
@@ -628,13 +851,13 @@ end
 
 local function RequestRaidVersions()
     if not IsInRaidGroup() then
-        PrintVersionMessage("Versionsabfrage nur im Raid möglich.")
+        PrintVersionMessage("Version check is only possible in a raid.")
         return
     end
 
     RegisterVersionMessagePrefix()
     SLM.versionRequestActive = true
-    PrintVersionMessage("Versionsabfrage gesendet. Antworten:")
+    PrintVersionMessage("Version check sent. Replies:")
     PrintVersionMessage(GetShortPlayerName(UnitName("player")) .. " - " .. ADDON_VERSION)
     SendAddonMessage(ADDON_MESSAGE_PREFIX, "VERSION_REQUEST", "RAID")
 end
@@ -827,9 +1050,9 @@ end
 
 local function ConfirmResetWishlist()
     StaticPopupDialogs.SKYVAS_LOOTMASTER_RESET_WISHLIST = {
-        text = "Wishlist wirklich zurücksetzen?",
-        button1 = YES,
-        button2 = NO,
+        text = "Really reset the wishlist?",
+        button1 = "Yes",
+        button2 = "No",
         OnAccept = function()
             ResetWishlist()
             UpdateWishlistView()
@@ -979,6 +1202,12 @@ local function MigrateItem(item)
     end
 
     item.startedAt = item.startedAt or time()
+
+    -- Sessions saved by an older version still hold German status texts.
+    if item.statusText then
+        item.statusText = string.gsub(item.statusText, "^(%S+) mit (%d+)$", "%1 with %2")
+        item.statusText = string.gsub(item.statusText, "^Keine gültigen Rolls für ", "No valid rolls for ")
+    end
 end
 
 local function RestoreSession()
@@ -1016,13 +1245,13 @@ end
 
 local function ConfirmResetSession()
     StaticPopupDialogs.SKYVAS_LOOTMASTER_RESET_SESSION = {
-        text = "Session wirklich zurücksetzen?",
-        button1 = YES,
-        button2 = NO,
+        text = "Really reset the session?",
+        button1 = "Yes",
+        button2 = "No",
         OnAccept = function()
             ResetSession()
             if SLM.statusText then
-                SLM.statusText:SetText("Session zurückgesetzt.")
+                SLM.statusText:SetText("Session reset.")
             end
         end,
         timeout = 0,
@@ -1074,7 +1303,7 @@ end
 local function PrintLootAssignment(attempt)
     if DEFAULT_CHAT_FRAME then
         local playerName = ColorizeName(attempt.playerName, FindPlayerClass(attempt.playerName))
-        DEFAULT_CHAT_FRAME:AddMessage("|cff66ccffSkyva's Lootmaster:|r " .. attempt.itemLink .. " an " .. playerName .. " vergeben.")
+        DEFAULT_CHAT_FRAME:AddMessage("|cff66ccffSkyva's Lootmaster:|r " .. attempt.itemLink .. " given to " .. playerName .. ".")
     end
 end
 
@@ -1433,16 +1662,16 @@ RefreshMasterLootFallbackDialog = function()
     SLM.masterLootFallbackHasLootCandidates = hasLootCandidates
     SLM.masterLootFallbackSelectedName = selectedName
 
-    local text = GetMasterLootOptionLabel(SLM.masterLootFallbackOption) .. ": Spieler auswählen"
+    local text = GetMasterLootOptionLabel(SLM.masterLootFallbackOption) .. ": Select a player"
     if wantedName ~= "" and not FindSelectableCandidate(candidates, wantedName) then
-        text = wantedName .. " kann diese Beute nicht erhalten.\n" .. text
+        text = wantedName .. " cannot receive this loot.\n" .. text
         dialog:SetHeight(134)
     else
         dialog:SetHeight(118)
     end
     dialog.text:SetText(text)
     UIDropDownMenu_SetSelectedValue(dialog.dropdown, selectedName)
-    UIDropDownMenu_SetText(dialog.dropdown, selectedName or "Bitte wählen")
+    UIDropDownMenu_SetText(dialog.dropdown, selectedName or "Please select")
     if selectedName then
         dialog.okButton:Enable()
     else
@@ -1475,14 +1704,13 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
         dialog:RegisterForDrag("LeftButton")
         dialog:SetScript("OnDragStart", dialog.StartMoving)
         dialog:SetScript("OnDragStop", dialog.StopMovingOrSizing)
-        dialog:SetBackdrop({
-            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-            tile = true,
-            tileSize = 32,
-            edgeSize = 32,
-            insets = { left = 11, right = 12, top = 12, bottom = 11 },
-        })
+        Style.AddBox(dialog, Style.window)
+        local accentLine = dialog:CreateTexture(nil, "OVERLAY")
+        accentLine:SetPoint("TOPLEFT", dialog, "TOPLEFT", 0, 0)
+        accentLine:SetPoint("TOPRIGHT", dialog, "TOPRIGHT", 0, 0)
+        accentLine:SetHeight(2)
+        Style.SetColor(accentLine, Style.accent)
+        dialog:SetScript("OnShow", Style.Refresh)
         dialog:Hide()
 
         dialog.text = dialog:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -1493,6 +1721,7 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
         dialog.dropdown = CreateFrame("Frame", "SkyvasLootmasterMasterLootFallbackDropdown", dialog, "UIDropDownMenuTemplate")
         dialog.dropdown:SetPoint("TOP", dialog.text, "BOTTOM", -18, -6)
 
+        Style.SkinDropdown(dialog.dropdown)
         UIDropDownMenu_SetWidth(dialog.dropdown, 150)
         UIDropDownMenu_Initialize(dialog.dropdown, function()
             for _, candidate in ipairs(SLM.masterLootFallbackCandidates or {}) do
@@ -1500,7 +1729,7 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
                 info.text = candidate.name
                 info.value = candidate.name
                 if not candidate.selectable then
-                    info.text = candidate.name .. " (nicht berechtigt)"
+                    info.text = candidate.name .. " (not eligible)"
                     info.disabled = 1
                 end
                 info.checked = NormalizePlayerName(SLM.masterLootFallbackSelectedName) == NormalizePlayerName(candidate.name)
@@ -1516,6 +1745,7 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
 
         dialog.okButton = CreateButton(dialog, "SkyvasLootmasterMasterLootFallbackOkButton", "OK", 70)
         dialog.okButton:SetPoint("BOTTOMLEFT", dialog, "BOTTOMLEFT", 48, 18)
+        Style.SetBorderColor(dialog.okButton.box, Style.accent)
         dialog.okButton:SetScript("OnClick", function()
             local selectedName = SLM.masterLootFallbackSelectedName
             if not selectedName then
@@ -1540,7 +1770,7 @@ local function ShowMasterLootFallbackDialog(slot, itemLink, wantedName, optionKe
             end
         end)
 
-        dialog.cancelButton = CreateButton(dialog, "SkyvasLootmasterMasterLootFallbackCancelButton", "Abbrechen", 90)
+        dialog.cancelButton = CreateButton(dialog, "SkyvasLootmasterMasterLootFallbackCancelButton", "Cancel", 90)
         dialog.cancelButton:SetPoint("LEFT", dialog.okButton, "RIGHT", 8, 0)
         dialog.cancelButton:SetScript("OnClick", function()
             SLM.masterLootSelectionPending = false
@@ -1589,6 +1819,22 @@ local function CloseMasterLootSelectionIfNotMasterLooter()
     end
 end
 
+-- Names what a click would do right now.
+local function ShowTitleIconTooltip(button)
+    GameTooltip:SetOwner(button, "ANCHOR_TOP")
+    GameTooltip:SetText(button.getTooltip(), 1, 1, 1)
+    GameTooltip:AddLine("Double-click", 0.65, 0.65, 0.65)
+    GameTooltip:AddLine("Requires Lead", 0.65, 0.65, 0.65)
+    GameTooltip:Show()
+end
+
+-- The server confirms a change with a delay, so an open tooltip has to follow the icon.
+local function RefreshTitleIconTooltip(button)
+    if button and GameTooltip:IsShown() and GameTooltip:IsOwned(button) then
+        ShowTitleIconTooltip(button)
+    end
+end
+
 local function UpdateMasterLootIcon()
     if not SLM.masterLootIcon then
         return
@@ -1599,6 +1845,7 @@ local function UpdateMasterLootIcon()
     else
         SLM.masterLootIcon:SetAlpha(0.35)
     end
+    RefreshTitleIconTooltip(SLM.masterLootButton)
 end
 
 local function IsHeroicDifficulty()
@@ -1658,6 +1905,7 @@ local function UpdateHeroicIcon()
         SLM.heroicIcon:SetVertexColor(0.45, 0.45, 0.45)
         SLM.heroicIcon:SetAlpha(0.75)
     end
+    RefreshTitleIconTooltip(SLM.heroicButton)
 end
 
 local function UpdateTitleIconButtonLayers()
@@ -1671,6 +1919,10 @@ local function UpdateTitleIconButtonLayers()
     end
     if SLM.heroicButton then
         SLM.heroicButton:SetFrameLevel(iconButtonLevel + 1)
+    end
+    -- The click areas of the icons reach into the close button, which must win there.
+    if SLM.closeButton then
+        SLM.closeButton:SetFrameLevel(iconButtonLevel + 2)
     end
 end
 
@@ -1783,9 +2035,9 @@ end
 
 local function ConfirmGroupLootRequest(playerName)
     StaticPopupDialogs.SKYVAS_LOOTMASTER_GROUP_LOOT_REQUEST = {
-        text = (playerName or "Ein Spieler") .. " möchte auf Gruppenplündern umstellen.",
-        button1 = YES,
-        button2 = NO,
+        text = (playerName or "A player") .. " wants to switch to group loot.",
+        button1 = "Yes",
+        button2 = "No",
         OnAccept = function()
             if SetLootMethod then
                 SetLootMethod("group")
@@ -1898,13 +2150,49 @@ local function UpdateLootThresholdButton()
     local settings = GetMasterLootSettings()
     for _, option in ipairs(LOOT_THRESHOLD_OPTIONS) do
         if option.value == settings.lootThreshold then
-            SLM.lootThresholdButton:SetText("Schwelle: " .. option.short)
+            SLM.lootThresholdButton:SetText("Threshold: " .. option.short)
         end
     end
     if settings.locked then
         SLM.lootThresholdButton:Disable()
     else
         SLM.lootThresholdButton:Enable()
+    end
+end
+
+local function IsGroupLeader()
+    if IsInRaidGroup() then
+        return IsRaidLeader and IsRaidLeader() and true or false
+    end
+    return IsPartyLeader and IsPartyLeader() and true or false
+end
+
+-- While the player already is master looter, a new choice counts at once. The threshold from before
+-- master looter stays remembered, so switching back to group loot still restores it.
+local function ApplyChosenLootThreshold(threshold)
+    local pending = SLM.pendingLootThreshold
+    if pending and pending.lootMethod == "master" and GetTime() <= pending.expiresAt then
+        if threshold then
+            pending.threshold = threshold
+        else
+            SLM.pendingLootThreshold = nil
+        end
+        return
+    end
+    if not IsPlayerMasterLooter() or not IsGroupLeader() then
+        return
+    end
+
+    local settings = GetMasterLootSettings()
+    local currentThreshold = GetLootThreshold()
+    local newThreshold = threshold or settings.previousLootThreshold
+    if threshold then
+        settings.previousLootThreshold = settings.previousLootThreshold or currentThreshold
+    else
+        settings.previousLootThreshold = nil
+    end
+    if newThreshold and newThreshold ~= currentThreshold then
+        SetLootThreshold(newThreshold)
     end
 end
 
@@ -1915,7 +2203,7 @@ local function ShowLootThresholdMenu(button)
 
     local settings = GetMasterLootSettings()
     local menu = {
-        { text = "Plünderschwelle als PM", isTitle = true, notCheckable = true },
+        { text = "Loot Threshold (PM)", isTitle = true, notCheckable = true },
     }
     for _, option in ipairs(LOOT_THRESHOLD_OPTIONS) do
         table.insert(menu, {
@@ -1923,6 +2211,7 @@ local function ShowLootThresholdMenu(button)
             checked = option.value == settings.lootThreshold,
             func = function()
                 settings.lootThreshold = option.value
+                ApplyChosenLootThreshold(option.value)
                 SaveSession()
                 UpdateLootThresholdButton()
             end,
@@ -1930,6 +2219,94 @@ local function ShowLootThresholdMenu(button)
     end
 
     EasyMenu(menu, SLM.lootThresholdMenuFrame, button, 0, 0, "MENU")
+end
+
+local function GetGroupPlayers()
+    local players = {}
+
+    if GetNumRaidMembers and GetNumRaidMembers() > 0 then
+        for index = 1, GetNumRaidMembers() do
+            local name, _, _, _, _, classFile = GetRaidRosterInfo(index)
+            if TrimText(name) ~= "" then
+                table.insert(players, { name = name, classFile = classFile })
+            end
+        end
+    else
+        local units = { "player" }
+        for index = 1, (GetNumPartyMembers and GetNumPartyMembers() or 0) do
+            table.insert(units, "party" .. index)
+        end
+        for _, unit in ipairs(units) do
+            local name = UnitName(unit)
+            if TrimText(name) ~= "" then
+                local _, classFile = UnitClass(unit)
+                table.insert(players, { name = name, classFile = classFile })
+            end
+        end
+    end
+
+    table.sort(players, function(a, b)
+        return a.name < b.name
+    end)
+    return players
+end
+
+local function ShowPlayerMenu(button, input)
+    if not button.menuFrame then
+        button.menuFrame = CreateFrame("Frame", button:GetName() .. "Menu", UIParent, "UIDropDownMenuTemplate")
+    end
+
+    local menu = {
+        { text = "Select a player", isTitle = true, notCheckable = true },
+    }
+    for _, player in ipairs(GetGroupPlayers()) do
+        table.insert(menu, {
+            text = ColorizeName(player.name, player.classFile),
+            checked = NormalizePlayerName(player.name) == NormalizePlayerName(input:GetText()),
+            func = function()
+                if GetMasterLootSettings().locked then
+                    return
+                end
+                input:ClearFocus()
+                input:SetText(player.name)
+                SaveMasterLootSettings()
+            end,
+        })
+    end
+
+    -- Opens beside the field and moves up as far as a full raid needs to stay on the screen.
+    local menuHeight = table.getn(menu) * 16 + 30
+    local lift = math.max(0, menuHeight - (button:GetTop() or menuHeight))
+    EasyMenu(menu, button.menuFrame, button, button:GetWidth() + 4, button:GetHeight() + lift, "MENU")
+end
+
+local function CreatePlayerMenuButton(input)
+    local button = CreateFrame("Button", input:GetName() .. "PlayerButton", input)
+    button:SetWidth(20)
+    button:SetHeight(20)
+    button:SetPoint("RIGHT", input, "RIGHT", 0, 0)
+    Style.SkinButton(button)
+    Style.AddArrow(button, false)
+    button:SetScript("OnClick", function(self)
+        ShowPlayerMenu(self, input)
+    end)
+    -- Keeps long names from running under the button.
+    input:SetTextInsets(0, 22, 0, 0)
+    input.playerButton = button
+end
+
+local function UpdatePlayerMenuButton(input, locked)
+    if not input.playerButton then
+        return
+    end
+
+    if locked then
+        input.playerButton:Disable()
+        input.playerButton:SetAlpha(0.4)
+    else
+        input.playerButton:Enable()
+        input.playerButton:SetAlpha(1)
+    end
 end
 
 local function ToggleMasterLootFromTitle()
@@ -1992,9 +2369,9 @@ end
 
 local function ConfirmMasterLootForPlayerRequest(playerName)
     StaticPopupDialogs.SKYVAS_LOOTMASTER_PM_PLAYER_REQUEST = {
-        text = (playerName or "Ein Spieler") .. " möchte Plündermeister werden.",
-        button1 = YES,
-        button2 = NO,
+        text = (playerName or "A player") .. " wants to become master looter.",
+        button1 = "Yes",
+        button2 = "No",
         OnAccept = function()
             local unitToken, fallbackIndex = FindLootMethodUnit(playerName)
             SetMasterLootTo(playerName, unitToken, fallbackIndex)
@@ -2007,6 +2384,45 @@ local function ConfirmMasterLootForPlayerRequest(playerName)
     StaticPopup_Show("SKYVAS_LOOTMASTER_PM_PLAYER_REQUEST")
 end
 
+-- The setting may hold several keywords separated by commas. The command is already trimmed and lower case.
+local function IsAutoInviteKeyword(command, keywords)
+    if command == "" then
+        return false
+    end
+
+    for keyword in string.gmatch(keywords or "", "[^,]+") do
+        if string.lower(TrimText(keyword)) == command then
+            return true
+        end
+    end
+    return false
+end
+
+local function ConfirmLeadRequest(playerName)
+    local unitToken = FindLootMethodUnit(playerName)
+    if not unitToken or unitToken == "player" or not IsGroupLeader() then
+        return
+    end
+
+    StaticPopupDialogs.SKYVAS_LOOTMASTER_LEAD_REQUEST = {
+        text = playerName .. " wants to become group leader.",
+        button1 = "Yes",
+        button2 = "No",
+        OnAccept = function()
+            -- The group may have changed while the question was open, so look the player up again.
+            local currentUnit = FindLootMethodUnit(playerName)
+            if currentUnit and IsGroupLeader() and PromoteToLeader then
+                PromoteToLeader(currentUnit)
+            end
+        end,
+        timeout = 0,
+        whileDead = 1,
+        hideOnEscape = 1,
+        preferredIndex = 3,
+    }
+    StaticPopup_Show("SKYVAS_LOOTMASTER_LEAD_REQUEST")
+end
+
 local function HandleAssistantWhisper(message, sender)
     if not sender then
         return
@@ -2015,14 +2431,18 @@ local function HandleAssistantWhisper(message, sender)
     local command = string.lower(TrimText(message or ""))
     local playerName = string.gsub(sender, "%-.+$", "")
     local settings = GetMasterLootSettings()
-    local autoInviteKeyword = string.lower(TrimText(settings.autoInviteKeyword or ""))
 
-    if autoInviteKeyword ~= "" and command == autoInviteKeyword then
+    if IsAutoInviteKeyword(command, settings.autoInviteKeyword) then
         if InviteUnit then
             InviteUnit(playerName)
         elseif InviteByName then
             InviteByName(playerName)
         end
+        return
+    end
+
+    -- All commands change the group, which only works as its leader. Auto invite above is not affected.
+    if string.sub(command, 1, 1) ~= "!" or not IsGroupLeader() then
         return
     end
 
@@ -2033,6 +2453,11 @@ local function HandleAssistantWhisper(message, sender)
 
     if command == "!pm" then
         SetMasterLootTo(UnitName("player"), "player", 0)
+        return
+    end
+
+    if command == "!lead" then
+        ConfirmLeadRequest(playerName)
         return
     end
 
@@ -2482,7 +2907,7 @@ local function MarkRollAsWinner(item, rollInfo)
     end
 
     item.selectedRollId = rollInfo.rollId
-    item.statusText = rollInfo.name .. " mit " .. rollInfo.roll
+    item.statusText = rollInfo.name .. " with " .. rollInfo.roll
     RememberWinner(item, rollInfo)
     SaveSession()
     UpdateDialog()
@@ -2507,14 +2932,14 @@ local function ShowRollContextMenu(row, item, rollInfo)
             notCheckable = true,
         },
         {
-            text = "Als Gewinner markieren",
+            text = "Mark as winner",
             notCheckable = true,
             func = function()
                 MarkRollAsWinner(item, rollInfo)
             end,
         },
         {
-            text = "Zum vorherigen Item verschieben",
+            text = "Move to previous item",
             notCheckable = true,
             disabled = not canMovePrevious,
             func = function()
@@ -2522,7 +2947,7 @@ local function ShowRollContextMenu(row, item, rollInfo)
             end,
         },
         {
-            text = "Zum nächsten Item verschieben",
+            text = "Move to next item",
             notCheckable = true,
             disabled = not canMoveNext,
             func = function()
@@ -2530,14 +2955,14 @@ local function ShowRollContextMenu(row, item, rollInfo)
             end,
         },
         {
-            text = "Roll entfernen",
+            text = "Remove roll",
             notCheckable = true,
             func = function()
                 RemoveRollFromItem(item, rollInfo)
             end,
         },
         {
-            text = CANCEL,
+            text = "Cancel",
             notCheckable = true,
         },
     }
@@ -2580,7 +3005,7 @@ local function AddRollRow(index, item, rollInfo)
     end)
     row:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:SetText("Roll-Zeit: " .. GetRollTimestampText(rollInfo), 1, 1, 1)
+        GameTooltip:SetText("Roll time: " .. GetRollTimestampText(rollInfo), 1, 1, 1)
         GameTooltip:Show()
     end)
     row:SetScript("OnLeave", function()
@@ -2634,7 +3059,7 @@ function UpdateWishlistView()
         row:SetScript("OnClick", nil)
         row:SetScript("OnEnter", nil)
         row:SetScript("OnLeave", nil)
-        row.text:SetText("Keine Items")
+        row.text:SetText("No items")
         row.text:SetTextColor(0.65, 0.65, 0.65)
         row:Show()
         rowIndex = rowIndex + 1
@@ -2675,38 +3100,601 @@ function UpdateWishlistView()
     SLM.wishlistScroll:SetVerticalScroll(0)
 end
 
-local function ShowLootView()
-    SLM.currentView = "loot"
-    SLM.lootFrame:Show()
-    SLM.wishlistFrame:Hide()
-    if SLM.settingsFrame then
-        SLM.settingsFrame:Hide()
+-- Dropped loot per corpse or chest. Stored newest first. The pages run from old to new like
+-- the items in the loot view. Kept in the saved variables, separate from the rolls.
+local History = {
+    minQuality = 4,
+    -- Link colors of epic, legendary and artifact items, for entries that other players share.
+    sharedColors = { a335ee = true, ff8000 = true, e6cc80 = true },
+    trashMinLevel = 80,
+    -- Emblems count as epic, but everybody gets them anyway.
+    ignoredItemIds = {
+        [29434] = true, -- Badge of Justice
+        [40752] = true, -- Emblem of Heroism
+        [40753] = true, -- Emblem of Valor
+        [45624] = true, -- Emblem of Conquest
+        [47241] = true, -- Emblem of Triumph
+        [49426] = true, -- Emblem of Frost
+    },
+    maxEntries = 200,
+    reopenSeconds = 2 * 60 * 60,
+    mergeSecondsOutsideRaid = 10 * 60,
+    openSpellSeconds = 15,
+    sendInterval = 0.1,
+    sendQueue = {},
+    -- Slow enough for the server's spam protection, which mutes players who post too fast.
+    printInterval = 0.3,
+    printQueue = {},
+    hint = "A player in your group with this addon has to loot the boss. Only epic or better items are listed.",
+    rowHeight = 18,
+    rows = {},
+    current = nil,
+}
+
+function History.GetEntries()
+    SkyvasLootmasterDB.lootHistory = SkyvasLootmasterDB.lootHistory or {}
+    return SkyvasLootmasterDB.lootHistory
+end
+
+-- Chests are no units, so their name is only known from the "Opening" cast right before.
+function History.RememberOpenedObject(unit, spellName, targetName)
+    if unit ~= "player" or not targetName or targetName == "" or not GetSpellInfo then
+        return
     end
-    SLM.viewToggleButton:SetText("L")
-    UpdateTitleIconButtonLayers()
+
+    if not History.openSpellNames then
+        History.openSpellNames = {}
+        for _, spellId in ipairs({ 3365, 6247, 6477, 6478, 21651, 22810 }) do
+            local name = GetSpellInfo(spellId)
+            if name then
+                History.openSpellNames[name] = true
+            end
+        end
+    end
+
+    if History.openSpellNames[spellName] then
+        History.openedObject = { name = targetName, expiresAt = GetTime() + History.openSpellSeconds }
+    end
+end
+
+function History.GetLootSource()
+    local openedObject = History.openedObject
+    History.openedObject = nil
+    if openedObject and GetTime() <= openedObject.expiresAt then
+        return openedObject.name, "object:" .. openedObject.name
+    end
+
+    for _, unit in ipairs({ "target", "mouseover" }) do
+        if UnitExists(unit) and UnitIsDead(unit) and not UnitIsPlayer(unit) then
+            return UnitName(unit), UnitGUID(unit), unit
+        end
+    end
+
+    return "Unknown", "unknown"
+end
+
+-- Identifies an item with its random suffix. Links differ between players in other parts, such as the level.
+function History.GetItemKey(link)
+    local itemId, suffixId = string.match(link or "", "item:(%d+):[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:(%-?%d+)")
+    if itemId then
+        return itemId .. ":" .. suffixId
+    end
+    return tostring(ExtractItemId(link) or link)
+end
+
+function History.CountItems(items)
+    local counts = {}
+    for _, item in ipairs(items) do
+        local itemKey = History.GetItemKey(item.link)
+        counts[itemKey] = (counts[itemKey] or 0) + item.count
+    end
+    return counts
+end
+
+function History.ContainsItems(items, searchedItems)
+    local counts = History.CountItems(items)
+    for itemKey, count in pairs(History.CountItems(searchedItems)) do
+        if count > (counts[itemKey] or 0) then
+            return false
+        end
+    end
+    return true
+end
+
+-- The mob id is the GUID of the corpse. It returns with the next raid id, and 10 and 25 player raids share it,
+-- so the raid size and the character belong to it and it only counts for a limited time.
+function History.FindEntry(key, items)
+    local characterKey = GetCharacterKey()
+    local isRaidKey = tonumber(string.match(key, "@(%d+)$")) > 5
+    local mergeSeconds = isRaidKey and History.reopenSeconds or History.mergeSecondsOutsideRaid
+    local sourceType = string.match(key, "^%a+")
+
+    for _, entry in ipairs(History.GetEntries()) do
+        local age = time() - entry.time
+        if age > mergeSeconds then
+            return nil
+        end
+        if entry.character == characterKey and entry.key then
+            local entryType = string.match(entry.key, "^%a+")
+            if entry.key == key and sourceType ~= "unknown" then
+                return entry
+            end
+            -- Chests have no id and their name depends on the client language, so compare what was in them.
+            local hasNoId = sourceType == "unknown" or entryType == "unknown" or (sourceType == "object" and entryType == "object")
+            if hasNoId and History.ContainsItems(entry.items, items) then
+                return entry
+            end
+        end
+    end
+    return nil
+end
+
+-- Adds what is missing to the entry of this mob, or creates the entry. Returns the items that were new.
+function History.AddItems(name, key, items, sharedBy)
+    local entries = History.GetEntries()
+    local entry = History.FindEntry(key, items)
+    local isNewEntry = not entry
+    if isNewEntry then
+        entry = { name = name, key = key, time = time(), items = {}, character = GetCharacterKey(), sharedBy = sharedBy }
+    end
+
+    local newItems = {}
+    for _, item in ipairs(items) do
+        local itemKey = History.GetItemKey(item.link)
+        local knownItem = nil
+        for _, entryItem in ipairs(entry.items) do
+            if History.GetItemKey(entryItem.link) == itemKey then
+                knownItem = entryItem
+                break
+            end
+        end
+        if not knownItem then
+            table.insert(entry.items, { link = item.link, count = item.count })
+            table.insert(newItems, item)
+        elseif item.count > knownItem.count then
+            knownItem.count = item.count
+            table.insert(newItems, item)
+        end
+    end
+    if table.getn(newItems) == 0 then
+        return newItems
+    end
+
+    if isNewEntry then
+        table.insert(entries, 1, entry)
+        while table.getn(entries) > History.maxEntries do
+            table.remove(entries)
+        end
+        -- Like in the loot view, new loot becomes the current page.
+        History.current = nil
+    end
+    if SLM.currentView == "history" and SLM.frame and SLM.frame:IsShown() then
+        History.Update()
+    end
+    return newItems
+end
+
+function History.GetGroupChannel()
+    if IsInInstance then
+        local _, instanceType = IsInInstance()
+        if instanceType == "pvp" or instanceType == "arena" then
+            return nil
+        end
+    end
+    if IsInRaidGroup() then
+        return "RAID"
+    elseif GetNumPartyMembers and GetNumPartyMembers() > 0 then
+        return "PARTY"
+    end
+    return nil
+end
+
+-- One message per item, because a message only holds about 250 characters. Sent one after the other.
+function History.ShareItems(name, key, items)
+    if not GetMasterLootSettings().shareHistoryEnabled or not History.GetGroupChannel() or string.find(key, "^unknown") then
+        return
+    end
+
+    for _, item in ipairs(items) do
+        local message = table.concat({ "LOOT", key, name, item.count, item.link }, "~")
+        if string.len(ADDON_MESSAGE_PREFIX) + string.len(message) < 250 then
+            table.insert(History.sendQueue, message)
+        end
+    end
+    if table.getn(History.sendQueue) == 0 then
+        return
+    end
+
+    History.sendFrame = History.sendFrame or CreateFrame("Frame")
+    History.sendFrame.elapsed = History.sendInterval
+    History.sendFrame:SetScript("OnUpdate", function(self, elapsed)
+        self.elapsed = self.elapsed + elapsed
+        if self.elapsed < History.sendInterval then
+            return
+        end
+        self.elapsed = 0
+
+        local message = table.remove(History.sendQueue, 1)
+        local channel = History.GetGroupChannel()
+        if message and channel then
+            SendAddonMessage(ADDON_MESSAGE_PREFIX, message, channel)
+        end
+        if table.getn(History.sendQueue) == 0 then
+            self:SetScript("OnUpdate", nil)
+        end
+    end)
+end
+
+-- Anybody in the group can send such messages, so only store what looks exactly like an entry.
+function History.HandleSharedLoot(prefix, message, channel, sender)
+    if prefix ~= ADDON_MESSAGE_PREFIX or (channel ~= "RAID" and channel ~= "PARTY") or IsOwnMessage(sender) then
+        return
+    end
+
+    local key, name, count, link = string.match(message or "", "^LOOT~([^~|]+)~([^~|]+)~(%d+)~([^~]+)$")
+    count = tonumber(count)
+    if not key or not (string.find(key, "^0x%x+@%d+$") or string.find(key, "^object:.+@%d+$")) then
+        return
+    end
+    if count < 1 or count > 1000 or not string.find(link, "^|c%x%x%x%x%x%x%x%x|Hitem:%d[%d:%-]*|h%[[^%]|]+%]|h|r$") then
+        return
+    end
+
+    if not History.sharedColors[string.lower(string.sub(link, 5, 10))] or History.ignoredItemIds[ExtractItemId(link)] then
+        return
+    end
+
+    History.AddItems(name, key, { { link = link, count = count } }, GetShortPlayerName(sender))
+end
+
+-- Only calls it trash when that is certain. Raid bosses show a skull instead of a level. Bosses of older raids
+-- partly do not, and those of dungeons never do, so everything there is kept, just like chests.
+function History.IsRaidTrash(unit)
+    if SkyvasLootmasterDB.historyDebug or not unit or not IsInInstance then
+        return false
+    end
+
+    local _, instanceType = IsInInstance()
+    return instanceType == "raid"
+        and UnitClassification(unit) ~= "worldboss"
+        and (UnitLevel(unit) or -1) >= History.trashMinLevel
+end
+
+-- Switches the trash filter off, in case it ever hides a boss.
+function History.ToggleDebug()
+    SkyvasLootmasterDB.historyDebug = not SkyvasLootmasterDB.historyDebug
+    if SkyvasLootmasterDB.historyDebug then
+        PrintVersionMessage("History debug is ON. Epic loot from trash is listed as well.")
+    else
+        PrintVersionMessage("History debug is OFF. Epic loot from raid trash is skipped.")
+    end
+end
+
+function History.RecordLoot()
+    local sourceName, sourceKey, sourceUnit = History.GetLootSource()
+    if (IsFishingLoot and IsFishingLoot()) or History.IsRaidTrash(sourceUnit) then
+        return
+    end
+
+    local items = {}
+    local itemByKey = {}
+    for slot = 1, GetNumLootItems() do
+        local link = GetLootSlotLink(slot)
+        if link then
+            local _, _, count, quality = GetLootSlotInfo(slot)
+            if (quality or 0) >= History.minQuality and not History.ignoredItemIds[ExtractItemId(link)] then
+                local itemKey = History.GetItemKey(link)
+                count = math.max(1, tonumber(count) or 1)
+                if itemByKey[itemKey] then
+                    itemByKey[itemKey].count = itemByKey[itemKey].count + count
+                else
+                    itemByKey[itemKey] = { link = link, count = count }
+                    table.insert(items, itemByKey[itemKey])
+                end
+            end
+        end
+    end
+    if table.getn(items) == 0 then
+        return
+    end
+
+    local maxPlayers = 0
+    if IsInInstance and IsInInstance() and GetInstanceInfo then
+        maxPlayers = tonumber((select(5, GetInstanceInfo()))) or 0
+    end
+    sourceName = sourceName or "Unknown"
+    local key = (sourceKey or "unknown") .. "@" .. maxPlayers
+    History.ShareItems(sourceName, key, History.AddItems(sourceName, key, items))
+end
+
+function History.GetRow(index)
+    if History.rows[index] then
+        return History.rows[index]
+    end
+
+    local row = CreateFrame("Button", nil, SLM.historyContent)
+    row:SetWidth(156)
+    row:SetHeight(History.rowHeight)
+    row.text = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    row.text:SetAllPoints(row)
+    row.text:SetJustifyH("LEFT")
+    row:SetScript("OnEnter", function(self)
+        if self.link then
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetHyperlink(self.link)
+            GameTooltip:Show()
+        end
+    end)
+    row:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+    row:SetScript("OnClick", function(self)
+        if self.link and HandleModifiedItemClick then
+            HandleModifiedItemClick(self.link)
+        end
+    end)
+    row:SetPoint("TOPLEFT", SLM.historyContent, "TOPLEFT", 4, -(index - 1) * History.rowHeight - 4)
+    History.rows[index] = row
+    return row
+end
+
+-- The arrows do the paging. The scroll bar only appears when one corpse holds more items than fit.
+function History.ShowScrollBar(isNeeded)
+    local scrollBarName = SLM.historyScroll:GetName() .. "ScrollBar"
+    for _, suffix in ipairs({ "", "ScrollUpButton", "ScrollDownButton" }) do
+        local part = _G[scrollBarName .. suffix]
+        if isNeeded then
+            part:Show()
+        else
+            part:Hide()
+        end
+    end
+end
+
+function History.Update()
+    if not SLM.historyFrame then
+        return
+    end
+
+    local entries = History.GetEntries()
+    local count = table.getn(entries)
+    local page = math.min(History.current or count, count)
+    local entry = entries[count - page + 1]
+    local items = entry and entry.items or {}
+
+    SLM.historyPageText:SetText(page .. " / " .. count)
+    SLM.historySourceButton.entry = entry
+    if entry then
+        SLM.historySourceText:SetText(entry.name .. " - " .. date("%H:%M", entry.time))
+        SLM.historySourceText:SetTextColor(1, 0.82, 0)
+    else
+        SLM.historySourceText:SetText("No loot yet")
+        SLM.historySourceText:SetTextColor(0.65, 0.65, 0.65)
+    end
+    SLM.historyHintText:SetText(entry and "" or History.hint)
+
+    for index, item in ipairs(items) do
+        local row = History.GetRow(index)
+        row.link = item.link
+        row.text:SetText(item.link .. (item.count > 1 and " x" .. item.count or ""))
+        row.text:SetTextColor(1, 1, 1)
+        row:Show()
+    end
+    for index = table.getn(items) + 1, table.getn(History.rows) do
+        History.rows[index]:Hide()
+    end
+
+    local contentHeight = table.getn(items) * History.rowHeight + 8
+    SLM.historyContent:SetHeight(math.max(50, contentHeight))
+    History.ShowScrollBar(contentHeight > SLM.frame:GetHeight() - 80 - 66)
+    SLM.historyScroll:SetVerticalScroll(0)
+end
+
+function History.ShowPage(page)
+    local count = table.getn(History.GetEntries())
+    if page < 1 then
+        page = count
+    elseif page > count then
+        page = 1
+    end
+    History.current = page
+    History.Update()
+end
+
+function History.GetPage()
+    return History.current or table.getn(History.GetEntries())
+end
+
+-- Posts the current page in the group chat, one line for the boss and one per item.
+function History.PrintPage()
+    if table.getn(History.printQueue) > 0 then
+        return
+    end
+
+    local entry = SLM.historySourceButton.entry
+    if not entry then
+        return
+    end
+    if not History.GetGroupChannel() then
+        PrintVersionMessage("Printing the history is only possible in a raid or party.")
+        return
+    end
+
+    table.insert(History.printQueue, entry.name)
+    for _, item in ipairs(entry.items) do
+        table.insert(History.printQueue, item.link .. (item.count > 1 and " x" .. item.count or ""))
+    end
+
+    History.printFrame = History.printFrame or CreateFrame("Frame")
+    History.printFrame.elapsed = History.printInterval
+    History.printFrame:SetScript("OnUpdate", function(self, elapsed)
+        self.elapsed = self.elapsed + elapsed
+        if self.elapsed < History.printInterval then
+            return
+        end
+        self.elapsed = 0
+
+        local line = table.remove(History.printQueue, 1)
+        local channel = History.GetGroupChannel()
+        if line and channel then
+            SendChatMessage(line, channel)
+        end
+        if table.getn(History.printQueue) == 0 then
+            self:SetScript("OnUpdate", nil)
+        end
+    end)
+end
+
+function History.ConfirmReset()
+    StaticPopupDialogs.SKYVAS_LOOTMASTER_RESET_HISTORY = {
+        text = "Really reset the loot history?",
+        button1 = "Yes",
+        button2 = "No",
+        OnAccept = function()
+            SkyvasLootmasterDB.lootHistory = {}
+            History.current = nil
+            History.Update()
+        end,
+        timeout = 0,
+        whileDead = 1,
+        hideOnEscape = 1,
+        preferredIndex = 3,
+    }
+    StaticPopup_Show("SKYVAS_LOOTMASTER_RESET_HISTORY")
+end
+
+function History.CreateView(frame)
+    local historyFrame = CreateFrame("Frame", "SkyvasLootmasterHistoryView", frame)
+    historyFrame:SetAllPoints(frame)
+    historyFrame:Hide()
+
+    local title = historyFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOP", historyFrame, "TOP", 0, -42)
+    title:SetText("History")
+
+    local scroll = CreateFrame("ScrollFrame", "SkyvasLootmasterHistoryScrollFrame", historyFrame, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", historyFrame, "TOPLEFT", 18, -80)
+    scroll:SetPoint("BOTTOMRIGHT", historyFrame, "BOTTOMRIGHT", -42, 66)
+
+    -- Tells the scroll template to keep the bar hidden while everything fits.
+    scroll.scrollBarHideable = 1
+
+    local content = CreateFrame("Frame", "SkyvasLootmasterHistoryContent", scroll)
+    content:SetWidth(166)
+    content:SetHeight(50)
+    scroll:SetScrollChild(content)
+    Style.SkinScrollBar(scroll)
+
+    local pageText = historyFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    pageText:SetPoint("TOPRIGHT", historyFrame, "TOPRIGHT", -20, -42)
+    pageText:SetWidth(60)
+    pageText:SetHeight(14)
+    pageText:SetJustifyH("RIGHT")
+
+    local sourceButton = CreateFrame("Button", "SkyvasLootmasterHistorySourceButton", historyFrame)
+    sourceButton:SetPoint("TOP", historyFrame, "TOP", 0, -60)
+    sourceButton:SetWidth(190)
+    sourceButton:SetHeight(18)
+    sourceButton:SetScript("OnEnter", function(self)
+        if self.entry then
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetText(self.entry.name, 1, 1, 1)
+            GameTooltip:AddLine(date("%d.%m.%Y %H:%M", self.entry.time), 1, 1, 1)
+            if self.entry.sharedBy then
+                GameTooltip:AddLine("Shared by " .. self.entry.sharedBy, 1, 1, 1)
+            end
+            GameTooltip:AddLine(History.hint, 0.65, 0.65, 0.65, 1)
+            GameTooltip:Show()
+        end
+    end)
+    sourceButton:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+
+    local sourceText = sourceButton:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    sourceText:SetAllPoints(sourceButton)
+    sourceText:SetJustifyH("CENTER")
+
+    local hintText = historyFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    hintText:SetPoint("TOP", historyFrame, "TOP", 0, -90)
+    hintText:SetWidth(170)
+    hintText:SetJustifyH("CENTER")
+
+    -- Same order and meaning as in the loot view: left is older, right is newer.
+    local firstButton = CreateButton(historyFrame, "SkyvasLootmasterHistoryFirstButton", "<<", 30)
+    firstButton:SetPoint("BOTTOMLEFT", historyFrame, "BOTTOMLEFT", 18, 34)
+    firstButton:SetScript("OnClick", function()
+        History.ShowPage(1)
+    end)
+
+    local previousButton = CreateButton(historyFrame, "SkyvasLootmasterHistoryPreviousButton", "<", 24)
+    previousButton:SetPoint("LEFT", firstButton, "RIGHT", 2, 0)
+    previousButton:SetScript("OnClick", function()
+        History.ShowPage(History.GetPage() - 1)
+    end)
+
+    local printButton = CreateButton(historyFrame, "SkyvasLootmasterHistoryPrintButton", "Print", 74)
+    printButton:SetPoint("LEFT", previousButton, "RIGHT", 2, 0)
+    printButton:SetScript("OnClick", History.PrintPage)
+    Style.SetBorderColor(printButton.box, Style.accent)
+    Style.AddTooltip(printButton, "Print", "Posts this page in the raid or party chat, one line per item.")
+
+    local resetButton = CreateButton(historyFrame, "SkyvasLootmasterHistoryResetButton", "Reset", 74)
+    resetButton:SetPoint("TOP", printButton, "BOTTOM", 0, 0)
+    resetButton:SetScript("OnClick", History.ConfirmReset)
+
+    local nextButton = CreateButton(historyFrame, "SkyvasLootmasterHistoryNextButton", ">", 24)
+    nextButton:SetPoint("LEFT", printButton, "RIGHT", 2, 0)
+    nextButton:SetScript("OnClick", function()
+        History.ShowPage(History.GetPage() + 1)
+    end)
+
+    local latestButton = CreateButton(historyFrame, "SkyvasLootmasterHistoryLatestButton", ">>", 30)
+    latestButton:SetPoint("LEFT", nextButton, "RIGHT", 2, 0)
+    latestButton:SetScript("OnClick", function()
+        History.ShowPage(table.getn(History.GetEntries()))
+    end)
+
+    SLM.historyPageText = pageText
+    SLM.historySourceButton = sourceButton
+    SLM.historySourceText = sourceText
+    SLM.historyHintText = hintText
+    SLM.historyFrame = historyFrame
+    SLM.historyScroll = scroll
+    SLM.historyContent = content
+end
+
+-- The active tab has no line towards the window, so both look like one surface.
+local function UpdateViewTabs()
+    for _, tab in ipairs(SLM.viewTabs or {}) do
+        local isActive = tab.view == SLM.currentView
+        Style.SetColor(tab:GetNormalTexture(), isActive and Style.window or Style.inactiveTab)
+        Style.SetColor(tab.box.right, isActive and Style.accent or Style.border)
+        tab.box.left:SetAlpha(isActive and 0 or 1)
+        if isActive then
+            tab.label:SetVertexColor(1, 0.82, 0)
+        else
+            tab.label:SetVertexColor(0.65, 0.65, 0.68)
+        end
+    end
+end
+
+local function ShowView(view)
+    SLM.currentView = view
+    for name, viewFrame in pairs({
+        loot = SLM.lootFrame,
+        wishlist = SLM.wishlistFrame,
+        history = SLM.historyFrame,
+        settings = SLM.settingsFrame,
+    }) do
+        if name == view then
+            viewFrame:Show()
+        else
+            viewFrame:Hide()
+        end
+    end
+    UpdateViewTabs()
     UpdateDialog()
-end
-
-local function ShowWishlistView()
-    SLM.currentView = "wishlist"
-    SLM.lootFrame:Hide()
-    if SLM.settingsFrame then
-        SLM.settingsFrame:Hide()
-    end
-    SLM.wishlistFrame:Show()
-    SLM.viewToggleButton:SetText("W")
-    UpdateTitleIconButtonLayers()
-    UpdateWishlistView()
-end
-
-local function ShowSettingsView()
-    SLM.currentView = "settings"
-    SLM.lootFrame:Hide()
-    SLM.wishlistFrame:Hide()
-    SLM.settingsFrame:Show()
-    SLM.viewToggleButton:SetText("S")
-    UpdateTitleIconButtonLayers()
-    UpdateMasterLootSettingsView()
 end
 
 function UpdateMasterLootSettingsView()
@@ -2722,11 +3710,14 @@ function UpdateMasterLootSettingsView()
     SLM.masterLootLockButton:SetChecked(settings.locked and true or false)
     SLM.assistantWhisperButton:SetChecked(settings.assistantWhisperEnabled and true or false)
     SLM.itemStatsButton:SetChecked(settings.itemStatsEnabled and true or false)
+    SLM.shareHistoryButton:SetChecked(settings.shareHistoryEnabled and true or false)
     SLM.masterLootTargetInput:SetText(settings.lootTarget or "")
     SLM.masterLootShardInput:SetText(settings.shardTarget or "")
     SLM.autoInviteInput:SetText(settings.autoInviteKeyword or "")
     UpdateMasterLootShardCounterText()
     UpdateLootThresholdButton()
+    UpdatePlayerMenuButton(SLM.masterLootTargetInput, settings.locked)
+    UpdatePlayerMenuButton(SLM.masterLootShardInput, settings.locked)
     if settings.locked then
         SLM.masterLootTargetInput:ClearFocus()
         SLM.masterLootShardInput:ClearFocus()
@@ -2759,6 +3750,9 @@ function UpdateDialog()
     if SLM.currentView == "wishlist" then
         UpdateWishlistView()
         return
+    elseif SLM.currentView == "history" then
+        History.Update()
+        return
     elseif SLM.currentView == "settings" then
         UpdateMasterLootSettingsView()
         return
@@ -2771,7 +3765,7 @@ function UpdateDialog()
         SLM.itemButton.link = nil
         SLM.timestampText:SetText("--:--:--")
         SLM.pageText:SetText("0 / 0")
-        SLM.itemText:SetText("Kein Item")
+        SLM.itemText:SetText("No item")
         SLM.statusText:SetText("")
         SLM.content:SetHeight(50)
         return
@@ -2793,15 +3787,15 @@ function UpdateDialog()
     if item.statusText then
         SLM.statusText:SetText(item.statusText)
     elseif winnerRoll and winnerGroup and not isManualWinner then
-        SLM.statusText:SetText(ColorizeName(winnerRoll.name, winnerRoll.classFile) .. " mit " .. winnerRoll.roll)
+        SLM.statusText:SetText(ColorizeName(winnerRoll.name, winnerRoll.classFile) .. " with " .. winnerRoll.roll)
     else
         SLM.statusText:SetText("")
     end
 
     if false and winnerRoll and winnerGroup then
-        local winnerPrefix = "Aktueller Gewinner: "
+        local winnerPrefix = "Current winner: "
         if isManualWinner then
-            winnerPrefix = "Ausgewählter Gewinner: "
+            winnerPrefix = "Selected winner: "
         end
         AddRow(rowIndex, winnerPrefix .. winnerRoll.roll .. " - " .. ColorizeName(winnerRoll.name, winnerRoll.classFile) .. " (" .. winnerGroup.label .. ")", 0.2, 1, 0.2)
         rowIndex = rowIndex + 1
@@ -2816,11 +3810,12 @@ function UpdateDialog()
         if group.key ~= "Main" and table.getn(rolls) == 0 then
             -- Only show optional categories once someone rolled for them.
         else
-        AddRow(rowIndex, group.label .. " (" .. group.range .. ") - " .. GetUniqueRollPlayerCount(rolls) .. " Spieler", 1, 0.82, 0, GetSmallHeaderFont())
+        local playerCount = GetUniqueRollPlayerCount(rolls)
+        AddRow(rowIndex, group.label .. " (" .. group.range .. ") - " .. playerCount .. (playerCount == 1 and " player" or " players"), 1, 0.82, 0, GetSmallHeaderFont())
         rowIndex = rowIndex + 1
 
         if table.getn(rolls) == 0 then
-            AddRow(rowIndex, "  Keine Rolls", 0.65, 0.65, 0.65)
+            AddRow(rowIndex, "  No rolls", 0.65, 0.65, 0.65)
             rowIndex = rowIndex + 1
         else
             for _, rollInfo in ipairs(rolls) do
@@ -2837,11 +3832,43 @@ function UpdateDialog()
 end
 
 function CreateButton(parent, name, text, width)
-    local button = CreateFrame("Button", name, parent, "UIPanelButtonTemplate")
+    local button = CreateFrame("Button", name, parent)
     button:SetWidth(width)
     button:SetHeight(24)
+    -- One unit of space above and below, so that stacked button rows do not touch.
+    Style.SkinButton(button, 0, 0, 1, 1)
+
+    local label = button:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    label:SetPoint("CENTER", button, "CENTER", 0, 0)
+    button:SetFontString(label)
+    button:SetNormalFontObject(GameFontHighlight)
+    button:SetHighlightFontObject(GameFontNormal)
+    button:SetDisabledFontObject(GameFontDisable)
+    button:SetPushedTextOffset(1, -1)
     button:SetText(text)
     return button
+end
+
+local function CreateViewTab(parent, index, view, textureName)
+    local tab = CreateFrame("Button", "SkyvasLootmasterViewTab" .. index, parent)
+    tab:SetWidth(VIEW_TAB_WIDTH)
+    tab:SetHeight(VIEW_TAB_HEIGHT)
+    -- Overlaps the window by one unit to cover its border line.
+    tab:SetPoint("TOPLEFT", parent, "TOPRIGHT", -1, -37 - (index - 1) * (VIEW_TAB_HEIGHT + 3))
+    Style.SkinButton(tab)
+    tab.view = view
+
+    -- The 3.3.5 client cannot rotate text, so the labels are white images that get their color here.
+    tab.label = tab:CreateTexture(nil, "OVERLAY")
+    tab.label:SetTexture("Interface\\AddOns\\" .. (ADDON_FOLDER or "SkyvasLootmaster") .. "\\Textures\\" .. textureName)
+    tab.label:SetWidth(16)
+    tab.label:SetHeight(64)
+    tab.label:SetPoint("CENTER", tab, "CENTER", 0, 0)
+
+    tab:SetScript("OnClick", function()
+        ShowView(view)
+    end)
+    return tab
 end
 
 local function CreateDialog()
@@ -2853,20 +3880,30 @@ local function CreateDialog()
     frame:SetWidth(226)
     frame:SetHeight(324)
     frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
-    frame:SetBackdrop({
-        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-        tile = true,
-        tileSize = 32,
-        edgeSize = 32,
-        insets = { left = 11, right = 12, top = 12, bottom = 11 },
-    })
+    Style.AddBox(frame, Style.window)
+
+    local header = frame:CreateTexture(nil, "BORDER")
+    header:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0)
+    header:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, 0)
+    header:SetHeight(32)
+    Style.SetColor(header, Style.header)
+
+    local headerLine = frame:CreateTexture(nil, "ARTWORK")
+    headerLine:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, 0)
+    headerLine:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, 0)
+    headerLine:SetHeight(2)
+    Style.SetColor(headerLine, Style.accent)
+
     frame:SetMovable(true)
+    -- Keeps the tabs reachable when the window is moved to the right edge of the screen.
+    frame:SetClampedToScreen(true)
+    frame:SetClampRectInsets(0, VIEW_TAB_WIDTH, 0, 0)
     frame:EnableMouse(true)
     frame:RegisterForDrag("LeftButton")
     frame:SetScript("OnDragStart", frame.StartMoving)
     frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
     frame:SetScript("OnShow", function()
+        Style.Refresh()
         UpdateTitleIconButtonLayers()
         UpdateMasterLootIcon()
         UpdateHeroicIcon()
@@ -2874,28 +3911,29 @@ local function CreateDialog()
     end)
     frame:Hide()
 
-    local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -5, -5)
-
-    local viewToggleButton = CreateButton(frame, "SkyvasLootmasterViewToggleButton", "L", 24)
-    viewToggleButton:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -8)
-    viewToggleButton:SetScript("OnClick", function()
-        if SLM.currentView == "loot" then
-            ShowWishlistView()
-        elseif SLM.currentView == "wishlist" then
-            ShowSettingsView()
-        else
-            ShowLootView()
-        end
+    local close = CreateButton(frame, "SkyvasLootmasterCloseButton", "×", 20)
+    close:SetHeight(22)
+    close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -5)
+    close:SetScript("OnClick", function()
+        frame:Hide()
     end)
 
+    local viewTabs = {
+        CreateViewTab(frame, 1, "loot", "Tab-Loot"),
+        CreateViewTab(frame, 2, "wishlist", "Tab-Wishlist"),
+        CreateViewTab(frame, 3, "history", "Tab-History"),
+        CreateViewTab(frame, 4, "settings", "Tab-Settings"),
+    }
+
     local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    title:SetPoint("TOP", frame, "TOP", 0, -18)
+    -- Slightly smaller than the default font, so both title icons fit beside the close button.
+    title:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 11, "")
+    title:SetPoint("TOP", frame, "TOP", -4, -11)
     title:SetText("Skyva's Lootmaster")
 
     local masterLootIcon = frame:CreateTexture(nil, "OVERLAY")
-    masterLootIcon:SetWidth(14)
-    masterLootIcon:SetHeight(14)
+    masterLootIcon:SetWidth(18)
+    masterLootIcon:SetHeight(18)
     masterLootIcon:SetTexture("Interface\\GroupFrame\\UI-Group-MasterLooter")
     masterLootIcon:SetPoint("RIGHT", title, "LEFT", -4, 0)
     masterLootIcon:SetAlpha(0.35)
@@ -2919,12 +3957,19 @@ local function CreateDialog()
         self.lastClickTime = nil
         ToggleMasterLootFromTitle()
     end)
+    masterLootButton.getTooltip = function()
+        return IsPlayerMasterLooter() and "Disable master looter" or "Enable master looter"
+    end
+    masterLootButton:SetScript("OnEnter", ShowTitleIconTooltip)
+    masterLootButton:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
 
     local heroicIcon = frame:CreateTexture(nil, "OVERLAY")
-    heroicIcon:SetWidth(20)
-    heroicIcon:SetHeight(20)
+    heroicIcon:SetWidth(24)
+    heroicIcon:SetHeight(24)
     heroicIcon:SetTexture("Interface\\LFGFrame\\UI-LFG-ICON-HEROIC")
-    heroicIcon:SetPoint("LEFT", title, "RIGHT", 4, -6)
+    heroicIcon:SetPoint("LEFT", title, "RIGHT", 4, -7)
     heroicIcon:SetVertexColor(0.45, 0.45, 0.45)
     heroicIcon:SetAlpha(0.75)
 
@@ -2947,6 +3992,14 @@ local function CreateDialog()
         self.lastClickTime = nil
         ToggleHeroicDifficultyFromTitle()
     end)
+    heroicButton.getTooltip = function()
+        return IsHeroicDifficulty() and "Switch to NHC" or "Switch to HC"
+    end
+    heroicButton:SetScript("OnEnter", ShowTitleIconTooltip)
+    heroicButton:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+
     local lootFrame = CreateFrame("Frame", "SkyvasLootmasterLootView", frame)
     lootFrame:SetAllPoints(frame)
 
@@ -2956,7 +4009,7 @@ local function CreateDialog()
 
     local wishlistTitle = wishlistFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     wishlistTitle:SetPoint("TOP", wishlistFrame, "TOP", 0, -42)
-    wishlistTitle:SetText("Wunschliste")
+    wishlistTitle:SetText("Wishlist")
 
     local settingsFrame = CreateFrame("Frame", "SkyvasLootmasterSettingsView", frame)
     settingsFrame:SetAllPoints(frame)
@@ -2981,9 +4034,9 @@ local function CreateDialog()
         local item = GetCurrentItem()
         if item and item.traded and item.tradedTo then
             GameTooltip:SetOwner(self, "ANCHOR_TOP")
-            GameTooltip:SetText("Gehandelt an: " .. item.tradedTo, 1, 1, 1)
+            GameTooltip:SetText("Traded to: " .. item.tradedTo, 1, 1, 1)
             if item.tradedAt then
-                GameTooltip:AddLine("Zeit: " .. item.tradedAt, 1, 1, 1)
+                GameTooltip:AddLine("Time: " .. item.tradedAt, 1, 1, 1)
             end
             GameTooltip:Show()
         end
@@ -3026,7 +4079,7 @@ local function CreateDialog()
     itemText:SetAllPoints(itemButton)
     itemText:SetHeight(22)
     itemText:SetJustifyH("CENTER")
-    itemText:SetText("Kein Item")
+    itemText:SetText("No item")
 
     local scroll = CreateFrame("ScrollFrame", "SkyvasLootmasterScrollFrame", frame, "UIPanelScrollFrameTemplate")
     scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 15, -80)
@@ -3073,31 +4126,31 @@ local function CreateDialog()
         UpdateDialog()
     end)
 
-    local announceButton = CreateButton(frame, "SkyvasLootmasterAnnounceButton", "Gewinner", 74)
+    local announceButton = CreateButton(frame, "SkyvasLootmasterAnnounceButton", "Winner", 74)
     announceButton:SetPoint("LEFT", previousButton, "RIGHT", 2, 0)
     announceButton:SetScript("OnClick", function()
         local item = GetCurrentItem()
         local winnerRoll, winnerGroup, isManualWinner = GetWinner(item)
 
         if not item then
-            SLM.statusText:SetText("Kein Item ausgewählt.")
+            SLM.statusText:SetText("No item selected.")
             return
         end
 
         if not winnerRoll then
-            item.statusText = "Keine gültigen Rolls für " .. item.name .. "."
+            item.statusText = "No valid rolls for " .. item.name .. "."
             SaveSession()
             UpdateDialog()
             return
         end
 
-        local winnerText = "Gewinner: "
+        local winnerText = "Winner: "
         if isManualWinner then
-            winnerText = "Manueller Gewinner: "
+            winnerText = "Manual winner: "
         end
-        item.statusText = winnerRoll.name .. " mit " .. winnerRoll.roll
+        item.statusText = winnerRoll.name .. " with " .. winnerRoll.roll
         RememberWinner(item, winnerRoll)
-        SendChatMessage("Gewinner: " .. winnerRoll.name .. " mit " .. winnerRoll.roll .. " (" .. winnerGroup.label .. ") gewinnt " .. item.link, "RAID")
+        SendChatMessage("Gewinner: " .. winnerRoll.name .. " mit " .. winnerRoll.roll .. " (" .. (winnerGroup.chatLabel or winnerGroup.label) .. ") gewinnt " .. item.link, "RAID")
         SaveSession()
         UpdateDialog()
     end)
@@ -3132,25 +4185,25 @@ local function CreateDialog()
     end)
 
     local focusRollButton = CreateButton(frame, "SkyvasLootmasterFocusRollButton", "FR", 36)
-    focusRollButton:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 15, 10)
+    focusRollButton:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 18, 10)
     focusRollButton:SetScript("OnClick", function()
         RandomRoll(101, 200)
     end)
 
     local mainRollButton = CreateButton(frame, "SkyvasLootmasterMainRollButton", "Main", 52)
-    mainRollButton:SetPoint("LEFT", focusRollButton, "RIGHT", 4, 0)
+    mainRollButton:SetPoint("LEFT", focusRollButton, "RIGHT", 2, 0)
     mainRollButton:SetScript("OnClick", function()
         RandomRoll(1, 100)
     end)
 
     local secRollButton = CreateButton(frame, "SkyvasLootmasterSecRollButton", "Sec", 44)
-    secRollButton:SetPoint("LEFT", mainRollButton, "RIGHT", 4, 0)
+    secRollButton:SetPoint("LEFT", mainRollButton, "RIGHT", 2, 0)
     secRollButton:SetScript("OnClick", function()
         RandomRoll(1, 99)
     end)
 
     local settingsButton = CreateButton(frame, "SkyvasLootmasterSettingsButton", "Reset", 52)
-    settingsButton:SetPoint("LEFT", secRollButton, "RIGHT", 4, 0)
+    settingsButton:SetPoint("LEFT", secRollButton, "RIGHT", 2, 0)
     settingsButton:SetScript("OnClick", function()
         ConfirmResetSession()
     end)
@@ -3210,10 +4263,8 @@ local function CreateDialog()
         ConfirmResetWishlist()
     end)
 
-    local wishlistSoundButton = CreateFrame("CheckButton", "SkyvasLootmasterWishlistSoundButton", wishlistFrame, "UICheckButtonTemplate")
+    local wishlistSoundButton = Style.CreateCheckButton(wishlistFrame, "SkyvasLootmasterWishlistSoundButton")
     wishlistSoundButton:SetPoint("BOTTOMLEFT", wishlistFrame, "BOTTOMLEFT", 56, 28)
-    wishlistSoundButton:SetWidth(24)
-    wishlistSoundButton:SetHeight(24)
     wishlistSoundButton:SetScript("OnClick", function()
         SetWishlistSoundEnabled(wishlistSoundButton:GetChecked())
         UpdateWishlistSoundButton()
@@ -3225,10 +4276,8 @@ local function CreateDialog()
     wishlistSoundText:SetPoint("LEFT", wishlistSoundButton, "RIGHT", -2, 0)
     wishlistSoundText:SetText("Sound")
 
-    local wishlistBoeButton = CreateFrame("CheckButton", "SkyvasLootmasterWishlistBoeButton", wishlistFrame, "UICheckButtonTemplate")
+    local wishlistBoeButton = Style.CreateCheckButton(wishlistFrame, "SkyvasLootmasterWishlistBoeButton")
     wishlistBoeButton:SetPoint("LEFT", wishlistSoundText, "RIGHT", 8, 0)
-    wishlistBoeButton:SetWidth(24)
-    wishlistBoeButton:SetHeight(24)
     wishlistBoeButton:SetScript("OnClick", function()
         SetWishlistBoeEnabled(wishlistBoeButton:GetChecked())
         UpdateWishlistBoeButton()
@@ -3241,26 +4290,22 @@ local function CreateDialog()
     SLM.wishlistBoeButton = wishlistBoeButton
     UpdateWishlistBoeButton()
 
-    local onlyWishlistPopupButton = CreateFrame("CheckButton", "SkyvasLootmasterOnlyWishlistPopupButton", wishlistFrame, "UICheckButtonTemplate")
+    local onlyWishlistPopupButton = Style.CreateCheckButton(wishlistFrame, "SkyvasLootmasterOnlyWishlistPopupButton")
     onlyWishlistPopupButton:SetPoint("BOTTOMLEFT", wishlistFrame, "BOTTOMLEFT", 34, 6)
-    onlyWishlistPopupButton:SetWidth(24)
-    onlyWishlistPopupButton:SetHeight(24)
     onlyWishlistPopupButton:SetScript("OnClick", function()
         SetOnlyWishlistPopupEnabled(onlyWishlistPopupButton:GetChecked())
         UpdateOnlyWishlistPopupButton()
     end)
 
     local onlyWishlistPopupText = wishlistFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    onlyWishlistPopupText:SetPoint("LEFT", onlyWishlistPopupButton, "RIGHT", -2, 2)
+    onlyWishlistPopupText:SetPoint("LEFT", onlyWishlistPopupButton, "RIGHT", -2, 0)
     onlyWishlistPopupText:SetText("Only Wishlist Popup")
 
     SLM.onlyWishlistPopupButton = onlyWishlistPopupButton
     UpdateOnlyWishlistPopupButton()
 
-    local masterLootEnabledButton = CreateFrame("CheckButton", "SkyvasLootmasterMasterLootEnabledButton", settingsFrame, "UICheckButtonTemplate")
+    local masterLootEnabledButton = Style.CreateCheckButton(settingsFrame, "SkyvasLootmasterMasterLootEnabledButton")
     masterLootEnabledButton:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 24, -62)
-    masterLootEnabledButton:SetWidth(24)
-    masterLootEnabledButton:SetHeight(24)
     masterLootEnabledButton:SetScript("OnClick", function()
         SaveMasterLootSettings()
     end)
@@ -3268,11 +4313,11 @@ local function CreateDialog()
     local masterLootEnabledText = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     masterLootEnabledText:SetPoint("LEFT", masterLootEnabledButton, "RIGHT", -2, 0)
     masterLootEnabledText:SetText("Auto Loot")
+    Style.AddCheckButtonTooltip(masterLootEnabledButton, masterLootEnabledText,
+        "As master looter, gives loot of green quality or better to the players set below when you open a corpse.")
 
-    local masterLootLockButton = CreateFrame("CheckButton", "SkyvasLootmasterMasterLootLockButton", settingsFrame, "UICheckButtonTemplate")
+    local masterLootLockButton = Style.CreateCheckButton(settingsFrame, "SkyvasLootmasterMasterLootLockButton")
     masterLootLockButton:SetPoint("LEFT", masterLootEnabledText, "RIGHT", 16, 0)
-    masterLootLockButton:SetWidth(24)
-    masterLootLockButton:SetHeight(24)
     masterLootLockButton:SetScript("OnClick", function()
         SaveMasterLootSettings()
         UpdateMasterLootSettingsView()
@@ -3281,23 +4326,24 @@ local function CreateDialog()
     local masterLootLockText = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     masterLootLockText:SetPoint("LEFT", masterLootLockButton, "RIGHT", -2, 0)
     masterLootLockText:SetText("Lock")
+    Style.AddCheckButtonTooltip(masterLootLockButton, masterLootLockText,
+        "Protects the loot threshold and the text fields below against changes.")
 
-    local assistantWhisperButton = CreateFrame("CheckButton", "SkyvasLootmasterAssistantWhisperButton", settingsFrame, "UICheckButtonTemplate")
+    local assistantWhisperButton = Style.CreateCheckButton(settingsFrame, "SkyvasLootmasterAssistantWhisperButton")
     assistantWhisperButton:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 24, -84)
-    assistantWhisperButton:SetWidth(24)
-    assistantWhisperButton:SetHeight(24)
     assistantWhisperButton:SetScript("OnClick", function()
         SaveMasterLootSettings()
     end)
 
     local assistantWhisperText = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     assistantWhisperText:SetPoint("LEFT", assistantWhisperButton, "RIGHT", -2, 0)
-    assistantWhisperText:SetText("Assi via Whisper")
+    assistantWhisperText:SetText("Assist via Whisper")
+    Style.AddCheckButtonTooltip(assistantWhisperButton, assistantWhisperText,
+        "Players can whisper you !assi to get raid assist and !keinassi to give it up.",
+        "Requires Lead")
 
-    local itemStatsButton = CreateFrame("CheckButton", "SkyvasLootmasterItemStatsButton", settingsFrame, "UICheckButtonTemplate")
+    local itemStatsButton = Style.CreateCheckButton(settingsFrame, "SkyvasLootmasterItemStatsButton")
     itemStatsButton:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 24, -106)
-    itemStatsButton:SetWidth(24)
-    itemStatsButton:SetHeight(24)
     itemStatsButton:SetScript("OnClick", function()
         SaveMasterLootSettings()
     end)
@@ -3305,24 +4351,44 @@ local function CreateDialog()
     local itemStatsText = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     itemStatsText:SetPoint("LEFT", itemStatsButton, "RIGHT", -2, 0)
     itemStatsText:SetText("Item with Stats")
+    Style.AddCheckButtonTooltip(itemStatsButton, itemStatsText,
+        "Adds slot, type and main stats to the raid warning when you post an item with Ctrl + Alt + right-click.")
+
+    local shareHistoryButton = Style.CreateCheckButton(settingsFrame, "SkyvasLootmasterShareHistoryButton")
+    shareHistoryButton:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 24, -128)
+    shareHistoryButton:SetScript("OnClick", function()
+        SaveMasterLootSettings()
+    end)
+    local shareHistoryText = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    shareHistoryText:SetPoint("LEFT", shareHistoryButton, "RIGHT", -2, 0)
+    shareHistoryText:SetText("Share History in Raid")
+    Style.AddCheckButtonTooltip(shareHistoryButton, shareHistoryText,
+        "Sends the loot you open to group members with this addon.",
+        History.hint)
 
     local masterLootTargetLabel = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    masterLootTargetLabel:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 28, -130)
+    masterLootTargetLabel:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 28, -162)
     masterLootTargetLabel:SetText("Loot")
+    Style.AddLabelTooltip(settingsFrame, masterLootTargetLabel, "Loot",
+        "This player receives all loot except shards and fragments.",
+        "Is cleared when you join a new raid.")
 
     -- Sits in the free space next to the "Loot" label, so the window keeps its size.
-    local lootThresholdButton = CreateButton(settingsFrame, "SkyvasLootmasterLootThresholdButton", "Schwelle: -", 108)
-    lootThresholdButton:SetHeight(16)
-    lootThresholdButton:SetPoint("TOPRIGHT", settingsFrame, "TOPLEFT", 194, -128)
-    lootThresholdButton:SetNormalFontObject(GameFontNormalSmall)
-    lootThresholdButton:SetHighlightFontObject(GameFontHighlightSmall)
+    local lootThresholdButton = CreateButton(settingsFrame, "SkyvasLootmasterLootThresholdButton", "Threshold: -", 108)
+    lootThresholdButton:SetHeight(18)
+    lootThresholdButton:SetPoint("TOPRIGHT", settingsFrame, "TOPLEFT", 194, -159)
+    lootThresholdButton:SetNormalFontObject(GameFontHighlightSmall)
+    lootThresholdButton:SetHighlightFontObject(GameFontNormalSmall)
     lootThresholdButton:SetDisabledFontObject(GameFontDisableSmall)
     lootThresholdButton:SetScript("OnClick", function(self)
         ShowLootThresholdMenu(self)
     end)
+    Style.AddTooltip(lootThresholdButton, "Threshold",
+        "Sets this loot threshold at once while you are master looter, otherwise when you enable it with the icon in the title.",
+        "Requires Lead")
 
     local masterLootTargetInput = CreateFrame("EditBox", "SkyvasLootmasterMasterLootTargetInput", settingsFrame, "InputBoxTemplate")
-    masterLootTargetInput:SetPoint("TOPLEFT", masterLootTargetLabel, "BOTTOMLEFT", -4, -6)
+    masterLootTargetInput:SetPoint("TOPLEFT", masterLootTargetLabel, "BOTTOMLEFT", -4, -8)
     masterLootTargetInput:SetWidth(170)
     masterLootTargetInput:SetHeight(20)
     masterLootTargetInput:SetAutoFocus(false)
@@ -3338,11 +4404,14 @@ local function CreateDialog()
     end)
 
     local masterLootShardLabel = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    masterLootShardLabel:SetPoint("TOPLEFT", masterLootTargetInput, "BOTTOMLEFT", 4, -12)
+    masterLootShardLabel:SetPoint("TOPLEFT", masterLootTargetInput, "BOTTOMLEFT", 4, -14)
     masterLootShardLabel:SetText("Shard/Frag (0)")
+    Style.AddLabelTooltip(settingsFrame, masterLootShardLabel, "Shard/Frag",
+        "This player receives Shadowfrost Shards and Fragments of Val'anyr. The number counts how many were given.",
+        "Is cleared when you join a new raid.")
 
     local masterLootShardInput = CreateFrame("EditBox", "SkyvasLootmasterMasterLootShardInput", settingsFrame, "InputBoxTemplate")
-    masterLootShardInput:SetPoint("TOPLEFT", masterLootShardLabel, "BOTTOMLEFT", -4, -6)
+    masterLootShardInput:SetPoint("TOPLEFT", masterLootShardLabel, "BOTTOMLEFT", -4, -8)
     masterLootShardInput:SetWidth(170)
     masterLootShardInput:SetHeight(20)
     masterLootShardInput:SetAutoFocus(false)
@@ -3358,11 +4427,14 @@ local function CreateDialog()
     end)
 
     local autoInviteLabel = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    autoInviteLabel:SetPoint("TOPLEFT", masterLootShardInput, "BOTTOMLEFT", 4, -12)
+    autoInviteLabel:SetPoint("TOPLEFT", masterLootShardInput, "BOTTOMLEFT", 4, -14)
     autoInviteLabel:SetText("AutoInv")
+    Style.AddLabelTooltip(settingsFrame, autoInviteLabel, "AutoInv",
+        "Invites everyone who whispers you one of these words.",
+        "Separate several words with commas.")
 
     local autoInviteInput = CreateFrame("EditBox", "SkyvasLootmasterAutoInviteInput", settingsFrame, "InputBoxTemplate")
-    autoInviteInput:SetPoint("TOPLEFT", autoInviteLabel, "BOTTOMLEFT", -4, -6)
+    autoInviteInput:SetPoint("TOPLEFT", autoInviteLabel, "BOTTOMLEFT", -4, -8)
     autoInviteInput:SetWidth(170)
     autoInviteInput:SetHeight(20)
     autoInviteInput:SetAutoFocus(false)
@@ -3377,8 +4449,20 @@ local function CreateDialog()
         self:ClearFocus()
     end)
 
+    History.CreateView(frame)
+    Style.SetBorderColor(announceButton.box, Style.accent)
+    Style.SkinScrollBar(scroll)
+    Style.SkinScrollBar(wishlistScroll)
+    Style.SkinInput(wishlistInput)
+    Style.SkinInput(masterLootTargetInput)
+    Style.SkinInput(masterLootShardInput)
+    Style.SkinInput(autoInviteInput)
+    CreatePlayerMenuButton(masterLootTargetInput)
+    CreatePlayerMenuButton(masterLootShardInput)
+
     SLM.frame = frame
-    SLM.viewToggleButton = viewToggleButton
+    SLM.viewTabs = viewTabs
+    SLM.closeButton = close
     SLM.masterLootIcon = masterLootIcon
     SLM.masterLootButton = masterLootButton
     SLM.heroicIcon = heroicIcon
@@ -3401,12 +4485,14 @@ local function CreateDialog()
     SLM.masterLootLockButton = masterLootLockButton
     SLM.assistantWhisperButton = assistantWhisperButton
     SLM.itemStatsButton = itemStatsButton
+    SLM.shareHistoryButton = shareHistoryButton
     SLM.masterLootTargetInput = masterLootTargetInput
     SLM.lootThresholdButton = lootThresholdButton
     SLM.masterLootShardLabel = masterLootShardLabel
     SLM.masterLootShardInput = masterLootShardInput
     SLM.autoInviteInput = autoInviteInput
     UpdateTitleIconButtonLayers()
+    UpdateViewTabs()
     UpdateMasterLootSettingsView()
 end
 
@@ -3492,7 +4578,7 @@ local function AnnounceRollItem(itemLink)
 
     CreateDialog()
     SLM.frame:Show()
-    ShowLootView()
+    ShowView("loot")
 
     local analysisItemLink = GetBaseItemLink(itemLink)
     local boeText = ""
@@ -3742,6 +4828,7 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
 
     if event == "CHAT_MSG_ADDON" then
         HandleVersionAddonMessage(message, sender, addonChannel, addonSender)
+        History.HandleSharedLoot(message, sender, addonChannel, addonSender)
         return
     end
 
@@ -3782,7 +4869,14 @@ SLM:SetScript("OnEvent", function(_, event, message, sender, addonChannel, addon
         if SLM.masterLootFallbackDialog then
             SLM.masterLootFallbackDialog:Hide()
         end
+        History.RecordLoot()
         HandleMasterLootOpened()
+        return
+    end
+
+    if event == "UNIT_SPELLCAST_SENT" then
+        -- Unit, spell, rank and target of the player's own casts.
+        History.RememberOpenedObject(message, sender, addonSender)
         return
     end
 
@@ -3844,6 +4938,10 @@ SlashCmdList.SKYVASLOOTMASTER = function(input)
         RequestRaidVersions()
         return
     end
+    if command == "debug" then
+        History.ToggleDebug()
+        return
+    end
 
     RestoreSession()
     CreateDialog()
@@ -3866,6 +4964,7 @@ SLM:RegisterEvent("PARTY_LOOT_METHOD_CHANGED")
 SLM:RegisterEvent("BAG_OPEN")
 SLM:RegisterEvent("TRADE_SHOW")
 SLM:RegisterEvent("LOOT_OPENED")
+SLM:RegisterEvent("UNIT_SPELLCAST_SENT")
 SLM:RegisterEvent("LOOT_CLOSED")
 SLM:RegisterEvent("LOOT_SLOT_CLEARED")
 SLM:RegisterEvent("CHAT_MSG_LOOT")

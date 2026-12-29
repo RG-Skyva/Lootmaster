@@ -13,15 +13,20 @@
   - Für jeden Roll ist ein Timestamp vorhanden
   - Mehrfachrolls werden gekennzeichnet
   - Rolls können über das Kontextmenü bearbeitet werden (verschieben, löschen, als gewinner markieren)
-- Wunschliste mit Visual und optionalem Sound Effekt, wenn ein betroffenes Items verrollt wird.
-  - Wunschliste ist Charakter-spezifisch
+- Wishlist mit Visual und optionalem Sound Effekt, wenn ein betroffenes Items verrollt wird.
+  - Wishlist ist Charakter-spezifisch
+- History mit dem gedroppten Loot pro Boss (ab Episch, möglichst ohne Trash)
+  - Ein Spieler in der Gruppe mit dem Addon muss den Boss anlooten
+  - Optional: Einträge werden im Raid bzw. in der Gruppe mit allen geteilt, die das Addon haben (standardmäßig aktiviert)
+  - Die aktuelle Seite kann per "Print" im Raid- bzw. Gruppenchat gepostet werden
+  - "/slm debug" schaltet den Trash-Filter aus bzw. wieder ein, falls ein Boss fehlt
 - BOEs werden ebenfalls unterstützt.
 - Addon wird sichtbar wenn
   - /slm in den chat eingeben wird
-  - ein Item von der Wunschliste in der Raidwarning geposted wird
+  - ein Item von der Wishlist in der Raidwarning geposted wird
   - je nach Einstellung: ein Item in der Raidwarning geposted wird
 ## Für Raidleads / Plündermeister
-- Automatischer Gruppeninvite über ein selbst festgelegtes Keyword
+- Automatischer Gruppeninvite über selbst festgelegte Keywords (mehrere mit Komma getrennt)
 - Automatische Zuweisung von Loot / Splitter bzw. Fragmente an die verantwortlichen Spieler
   - Wird nach mit dem Invite zu einem Schlachtzug zurückgesetzt, damit nicht versehentlich die Items falsch zugewiesen werden.
 - Erleichteres Posten von Loot über Tastenkombination + Klick auf Item (STRG+ALT+Rechtsklick)
@@ -29,11 +34,12 @@
   -  "BOE" Zusatz
 - Dem Gewinner wird innerhalb von 5 Minuten automatisch das Item ins Handelsfenster gelegt
   - Wird das Item automatisch gehandelt, so wird protokolliert, an welche Person das Item gehandelt wurde.
-- Whisper Commands durch fremde Spieler
+- Whisper Commands durch fremde Spieler (funktionieren nur, wenn man selbst Lead ist)
   - Optional: Mit "!assi" können Mitspieler sich Assistenzsrechte anfordern
   - Optional: Mit "!keinassi" können Mitspieler sich Assistenzsrechte wegnehmen
   - Mit "!pm" wechselt die Lootmethode zum Plündermeister. Raidlead wird PM
   - Mit "!pm me" wechselt die Lootmethode zu Plündermeister. Person wird zum PM nachdem der Raidlead es bestätigt.
+  - Mit "!lead" können Mitspieler den Lead anfragen. Erfordert die Bestätigung des Raidleads.
   - Mit "!group" wechselt die Lootmethode zu Plündern als Gruppe. Erfodert die Bestätigung des Raidleads.
 
 # Sonstiges
