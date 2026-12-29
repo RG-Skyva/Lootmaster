@@ -1,5 +1,5 @@
 local ADDON_FOLDER = ...
-local ADDON_VERSION = (GetAddOnMetadata and GetAddOnMetadata(ADDON_FOLDER or "SkyvasLootmaster", "Version")) or "1.2.1"
+local ADDON_VERSION = (GetAddOnMetadata and GetAddOnMetadata(ADDON_FOLDER or "SkyvasLootmaster", "Version")) or "1.2.2"
 local ADDON_MESSAGE_PREFIX = "SkyvasLM"
 
 SkyvasLootmasterDB = SkyvasLootmasterDB or {}
@@ -3149,7 +3149,8 @@ local History = {
     openSpellSeconds = 15,
     sendInterval = 0.1,
     sendQueue = {},
-    -- Slow enough for the server's spam protection, which mutes players who post too fast.
+    -- Party chat only: slow enough for the server's spam protection, which mutes players who
+    -- post too fast. Raid chat has no spam protection, so there all lines are sent at once.
     printInterval = 0.3,
     printQueue = {},
     hint = "A player in your group with this addon has to loot the boss. Only epic or better items are listed.",
@@ -3542,7 +3543,8 @@ function History.PrintPage()
     if not entry then
         return
     end
-    if not History.GetGroupChannel() then
+    local groupChannel = History.GetGroupChannel()
+    if not groupChannel then
         PrintVersionMessage("Printing the history is only possible in a raid or party.")
         return
     end
@@ -3550,6 +3552,14 @@ function History.PrintPage()
     table.insert(History.printQueue, entry.name)
     for _, item in ipairs(entry.items) do
         table.insert(History.printQueue, item.link .. (item.count > 1 and " x" .. item.count or ""))
+    end
+
+    if groupChannel == "RAID" then
+        for _, line in ipairs(History.printQueue) do
+            SendChatMessage(line, groupChannel)
+        end
+        History.printQueue = {}
+        return
     end
 
     History.printFrame = History.printFrame or CreateFrame("Frame")
