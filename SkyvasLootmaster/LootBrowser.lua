@@ -50,6 +50,7 @@ function Browser.LoadData()
         Browser.names[tonumber(itemId)] = name
     end
     Browser.parsedPages = {}
+    Browser.itemLevelText = SkyvasLootmasterLootData.itemLevels
     SkyvasLootmasterLootData = nil
     SkyvasLootmasterLootText = nil
 end
@@ -111,7 +112,7 @@ function Browser.GetPage(index)
     return page
 end
 
--- The level 80 filter has its own menu, which only leads to the matching loot.
+-- The WotLK filter has its own menu, which only leads to the matching loot.
 function Browser.GetRootMenu()
     return SLM.GetWishlistSettings().browserOnlyLevel80 and "ROOT80" or "ROOT"
 end
@@ -267,6 +268,20 @@ function Browser.GetSearchIndex()
     return searchIndex
 end
 
+-- The client only knows the level of items it has seen. The loot data covers all others.
+function Browser.GetItemLevel(itemId)
+    if not Browser.itemLevels then
+        Browser.itemLevels = {}
+        for level, itemIds in string.gmatch(Browser.itemLevelText, "(%d+)=([%d,]+)") do
+            for id in string.gmatch(itemIds, "%d+") do
+                Browser.itemLevels[tonumber(id)] = tonumber(level)
+            end
+        end
+        Browser.itemLevelText = nil
+    end
+    return select(4, GetItemInfo(itemId)) or Browser.itemLevels[itemId] or 0
+end
+
 function Browser.Search(text)
     local searchText = ToLower(string.gsub(string.gsub(text or "", "^%s+", ""), "%s+$", ""))
     if string.len(searchText) < Browser.minSearchLength then
@@ -278,11 +293,13 @@ function Browser.Search(text)
     for _, item in ipairs(Browser.GetSearchIndex()) do
         local name = GetItemInfo(item.itemId) or Browser.names[item.itemId] or ""
         if string.find(ToLower(name), searchText, 1, true) then
-            table.insert(results, { item = item, name = name })
+            table.insert(results, { item = item, name = name, level = Browser.GetItemLevel(item.itemId) })
         end
     end
     table.sort(results, function(a, b)
-        if a.item.quality ~= b.item.quality then
+        if a.level ~= b.level then
+            return a.level > b.level
+        elseif a.item.quality ~= b.item.quality then
             return a.item.quality > b.item.quality
         elseif a.name ~= b.name then
             return a.name < b.name
@@ -545,10 +562,13 @@ function Browser.UpdateItems()
         or "Double-click: add/remove   Right-click: menu")
 
     -- Only difficulties that exist are shown, side by side from the right edge.
+    -- A lone "Normal" button is left out: such a page often lists both modes under their own headings.
     local offset = -12
+    local canSwitch = lists and (table.getn(lists[3]) > 0 or table.getn(lists[4]) > 0
+        or table.getn(lists[1]) > 0 and table.getn(lists[2]) > 0)
     for variant = 4, 1, -1 do
         local button = Browser.variantButtons[variant]
-        if lists and table.getn(lists[variant]) > 0 then
+        if canSwitch and table.getn(lists[variant]) > 0 then
             button:SetText(Browser.GetVariantLabel(lists, variant))
             button:ClearAllPoints()
             button:SetPoint("TOPRIGHT", Browser.frame, "TOPRIGHT", offset, -42)
@@ -814,7 +834,7 @@ function Browser.Create()
 
     local levelButton = Style.CreateCheckButton(frame, "SkyvasLootmasterBrowserLevel80Button")
     local levelText = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    levelText:SetText("Only WotLK level 80 loot")
+    levelText:SetText("Only WotLK loot")
     -- Two rows: the hint on top, the filter and the page buttons below.
     Browser.hint:SetPoint("LEFT", frame, "BOTTOMLEFT", 218, 42)
     levelButton:SetPoint("LEFT", frame, "BOTTOMLEFT", 213, 18)
@@ -827,7 +847,7 @@ function Browser.Create()
     Style.AddCheckButtonTooltip(levelButton, levelText,
         "Limits the list and the search to:",
         "- WotLK raids",
-        "- WotLK dungeons (items for level 80)",
+        "- WotLK dungeons (normal and heroic)",
         "- Tier 7 to Tier 10 sets",
         "- WotLK professions")
 end
